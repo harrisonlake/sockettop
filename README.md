@@ -51,7 +51,7 @@ cargo fmt && cargo clippy && cargo test
 
 | Key | Mode | Action |
 | --- | --- | --- |
-| `↑` / `↓` or `j` / `k` | Normal | Move row selection up or down |
+| `↑` or `k` / `↓` or `j` | Normal | Move row selection up / down |
 | `/` | Normal | Enter live search mode |
 | `f` | Normal | Cycle socket state filter (adapted to active protocol filter) |
 | `p` | Normal | Cycle protocol filter (`ALL` -> `TCP` -> `UDP`) |

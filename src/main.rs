@@ -10,6 +10,7 @@ mod ui;
 
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,8 @@ struct CliConfig {
     once: bool,
     /// Target refresh interval in milliseconds in interactive mode.
     interval_ms: u64,
+    /// Prints usage to stdout and exits successfully when `true` (`--help` / `-h`).
+    help: bool,
 }
 
 impl Default for CliConfig {
@@ -44,9 +47,18 @@ impl Default for CliConfig {
         Self {
             once: false,
             interval_ms: 1000,
+            help: false,
         }
     }
 }
+
+/// Usage text printed by `--help` (stdout) and after invalid arguments (stderr).
+const USAGE: &str = "\
+usage: socktop [--once] [--interval-ms <ms>]
+
+  --once              print one plain-text snapshot to stdout and exit
+  --interval-ms <ms>  refresh interval for the interactive view (default 1000)
+  -h, --help          show this help";
 
 /// Filter mode applied to socket entries before rendering the TUI table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,10 +316,12 @@ where
                 }
                 cfg.interval_ms = parsed;
             }
+            // Stop parsing: help wins over any other flags and is not an error.
             "--help" | "-h" => {
-                return Err("usage: socktop [--once] [--interval-ms <ms>]".to_string());
+                cfg.help = true;
+                return Ok(cfg);
             }
-            other => return Err(format!("unknown argument '{other}'")),
+            other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
         }
     }
 
@@ -363,8 +377,24 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io
     terminal.show_cursor()
 }
 
+/// Wraps the current panic hook so a panic restores the terminal before printing its message.
+///
+/// Without this, a panic inside the event loop skips `restore_terminal`, leaving the shell in raw
+/// mode on the alternate screen with the panic message hidden.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Best effort only: errors here cannot be reported anywhere useful.
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        default_hook(info);
+    }));
+}
+
 /// Runs the interactive TUI loop until the user quits (`q` or `Ctrl+C`) or an I/O error occurs.
 fn run_tui(interval_ms: u64) -> io::Result<()> {
+    install_panic_hook();
+
     // Enter raw mode and alternate screen before starting the event loop.
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -453,27 +483,87 @@ fn apply_filters(
         .collect()
 }
 
-/// Rebuilds `visible_sockets` from `all_sockets` using active filters, search, sort mode, and selection clamping.
+/// Filter, search, and sort settings that decide which sockets are visible and in what order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewOptions {
+    /// Active socket state filter (`f`).
+    state_filter: SocketFilter,
+    /// Active protocol filter (`p`).
+    proto_filter: ProtoFilter,
+    /// Live search query (`/`); empty when no search is applied.
+    search_query: String,
+    /// Active sort mode (`s`).
+    sort_mode: SortMode,
+}
+
+impl Default for ViewOptions {
+    /// Starts unfiltered, unsearched, and in kernel order.
+    fn default() -> Self {
+        Self {
+            state_filter: SocketFilter::All,
+            proto_filter: ProtoFilter::All,
+            search_query: String::new(),
+            sort_mode: SortMode::None,
+        }
+    }
+}
+
+/// Identifies one socket across refreshes.
+///
+/// The inode alone is not unique: kernel-held sockets such as `TIME-WAIT` all report inode `0`,
+/// so the protocol and both endpoints are part of the key.
+type SocketKey = (&'static str, SocketAddr, SocketAddr, u64);
+
+/// Builds the [`SocketKey`] used to find the selected socket again after a rebuild.
+fn socket_key(entry: &SocketEntry) -> SocketKey {
+    (
+        entry.proto,
+        entry.local_addr,
+        entry.remote_addr,
+        entry.inode,
+    )
+}
+
+/// Rebuilds the visible rows from `all_sockets` using `view`, keeping the cursor on the same socket.
+///
+/// `previous` is the row list the current selection index refers to. If the selected socket is
+/// still visible it stays selected at its new row; if it closed or was filtered out, the row index
+/// is kept and clamped into bounds.
 fn refresh_visible_sockets(
     all_sockets: &[SocketEntry],
     proc_map: &HashMap<u64, ProcessInfo>,
-    state_filter: SocketFilter,
-    proto_filter: ProtoFilter,
-    search_query: &str,
-    sort_mode: SortMode,
+    view: &ViewOptions,
+    previous: &[SocketEntry],
     table_state: &mut TableState,
 ) -> Vec<SocketEntry> {
+    // Remember which socket the cursor is on before the row list changes underneath it.
+    let selected_key = table_state
+        .selected()
+        .and_then(|idx| previous.get(idx))
+        .map(socket_key);
+
     let mut visible = apply_filters(
         all_sockets,
         proc_map,
-        state_filter,
-        proto_filter,
-        search_query,
+        view.state_filter,
+        view.proto_filter,
+        &view.search_query,
     );
-    sort_sockets(&mut visible, proc_map, sort_mode);
-    // Keep the cursor inside bounds whenever filtering or live refresh shrinks the row count.
-    clamp_selection(table_state, visible.len());
+    sort_sockets(&mut visible, proc_map, view.sort_mode);
+
+    let new_pos =
+        selected_key.and_then(|key| visible.iter().position(|entry| socket_key(entry) == key));
+    match new_pos {
+        Some(pos) => table_state.select(Some(pos)),
+        // Keep the cursor inside bounds whenever filtering or live refresh shrinks the row count.
+        None => clamp_selection(table_state, visible.len()),
+    }
     visible
+}
+
+/// Reads all socket tables and the inode-to-process map in one go.
+fn load_snapshot() -> io::Result<(Vec<SocketEntry>, HashMap<u64, ProcessInfo>)> {
+    Ok((load_all_sockets()?, build_inode_map()?))
 }
 
 /// Polls keyboard input and refreshes `/proc` socket snapshots on a fixed cadence.
@@ -481,28 +571,19 @@ fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     interval: Duration,
 ) -> io::Result<()> {
-    let mut all_sockets = load_all_sockets()?;
-    let mut proc_map = build_inode_map()?;
-    let mut filter = SocketFilter::All;
-    let mut proto_filter = ProtoFilter::All;
-    let mut sort_mode = SortMode::None;
+    // The first load stays fatal: with no snapshot at all there is nothing useful to show.
+    let (mut all_sockets, mut proc_map) = load_snapshot()?;
+    let mut view = ViewOptions::default();
     let mut searching = false;
-    let mut search_query = String::new();
     let mut paused = false;
     let mut last_tick = Instant::now();
     let mut table_state = TableState::default();
     let mut show_inspector = false;
+    // Message from the most recent failed refresh; cleared by the next successful one.
+    let mut refresh_error: Option<String> = None;
 
-    let mut visible_sockets = refresh_visible_sockets(
-        &all_sockets,
-        &proc_map,
-        filter,
-        proto_filter,
-        &search_query,
-        sort_mode,
-        &mut table_state,
-    );
-    clamp_selection(&mut table_state, visible_sockets.len());
+    let mut visible_sockets =
+        refresh_visible_sockets(&all_sockets, &proc_map, &view, &[], &mut table_state);
 
     loop {
         terminal.draw(|frame| {
@@ -515,13 +596,14 @@ fn event_loop(
                 proc_map: &proc_map,
                 interval_ms: interval.as_millis() as u64,
                 paused,
-                filter_label: filter.label(),
-                proto_label: proto_filter.label(),
-                sort_label: sort_mode.label(),
-                search_query: &search_query,
+                filter_label: view.state_filter.label(),
+                proto_label: view.proto_filter.label(),
+                sort_label: view.sort_mode.label(),
+                search_query: &view.search_query,
                 searching,
                 show_inspector,
                 selected_socket,
+                refresh_error: refresh_error.as_deref(),
             };
             draw_ui(frame, &snap, &mut table_state);
         })?;
@@ -534,48 +616,27 @@ fn event_loop(
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
+            // Set by any key that changes filters, search, or sort so rows are rebuilt once below.
+            let mut view_changed = false;
+
             if searching {
                 // Route keystrokes to search input editing while `/` search mode is active.
                 match key.code {
                     KeyCode::Esc => {
-                        search_query.clear();
+                        view.search_query.clear();
                         searching = false;
-                        visible_sockets = refresh_visible_sockets(
-                            &all_sockets,
-                            &proc_map,
-                            filter,
-                            proto_filter,
-                            &search_query,
-                            sort_mode,
-                            &mut table_state,
-                        );
+                        view_changed = true;
                     }
                     KeyCode::Enter => {
                         searching = false;
                     }
                     KeyCode::Backspace => {
-                        search_query.pop();
-                        visible_sockets = refresh_visible_sockets(
-                            &all_sockets,
-                            &proc_map,
-                            filter,
-                            proto_filter,
-                            &search_query,
-                            sort_mode,
-                            &mut table_state,
-                        );
+                        view.search_query.pop();
+                        view_changed = true;
                     }
                     KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        search_query.push(c);
-                        visible_sockets = refresh_visible_sockets(
-                            &all_sockets,
-                            &proc_map,
-                            filter,
-                            proto_filter,
-                            &search_query,
-                            sort_mode,
-                            &mut table_state,
-                        );
+                        view.search_query.push(c);
+                        view_changed = true;
                     }
                     _ => {}
                 }
@@ -589,60 +650,29 @@ fn event_loop(
                     KeyCode::Char('/') => {
                         searching = true;
                     }
-                    KeyCode::Esc if !search_query.is_empty() => {
-                        search_query.clear();
-                        visible_sockets = refresh_visible_sockets(
-                            &all_sockets,
-                            &proc_map,
-                            filter,
-                            proto_filter,
-                            &search_query,
-                            sort_mode,
-                            &mut table_state,
-                        );
+                    KeyCode::Esc if !view.search_query.is_empty() => {
+                        view.search_query.clear();
+                        view_changed = true;
                     }
                     KeyCode::Char(' ') => paused = !paused,
                     KeyCode::Char('f') => {
-                        filter = filter.next_for_proto(proto_filter);
-                        visible_sockets = refresh_visible_sockets(
-                            &all_sockets,
-                            &proc_map,
-                            filter,
-                            proto_filter,
-                            &search_query,
-                            sort_mode,
-                            &mut table_state,
-                        );
+                        view.state_filter = view.state_filter.next_for_proto(view.proto_filter);
+                        view_changed = true;
                     }
                     KeyCode::Char('p') => {
-                        proto_filter = proto_filter.next();
-                        filter = filter.sanitize_for_proto(proto_filter);
-                        visible_sockets = refresh_visible_sockets(
-                            &all_sockets,
-                            &proc_map,
-                            filter,
-                            proto_filter,
-                            &search_query,
-                            sort_mode,
-                            &mut table_state,
-                        );
+                        view.proto_filter = view.proto_filter.next();
+                        view.state_filter = view.state_filter.sanitize_for_proto(view.proto_filter);
+                        view_changed = true;
                     }
                     KeyCode::Char('s') => {
-                        sort_mode = sort_mode.next();
-                        visible_sockets = refresh_visible_sockets(
-                            &all_sockets,
-                            &proc_map,
-                            filter,
-                            proto_filter,
-                            &search_query,
-                            sort_mode,
-                            &mut table_state,
-                        );
+                        view.sort_mode = view.sort_mode.next();
+                        view_changed = true;
                     }
-                    KeyCode::Up | KeyCode::Char('j') => {
+                    // `k` moves up and `j` moves down, as in vim and less.
+                    KeyCode::Up | KeyCode::Char('k') => {
                         move_selection(&mut table_state, visible_sockets.len(), -1);
                     }
-                    KeyCode::Down | KeyCode::Char('k') => {
+                    KeyCode::Down | KeyCode::Char('j') => {
                         move_selection(&mut table_state, visible_sockets.len(), 1);
                     }
                     KeyCode::Char('i') => {
@@ -651,23 +681,39 @@ fn event_loop(
                     _ => {}
                 }
             }
+
+            if view_changed {
+                visible_sockets = refresh_visible_sockets(
+                    &all_sockets,
+                    &proc_map,
+                    &view,
+                    &visible_sockets,
+                    &mut table_state,
+                );
+            }
         }
 
         if last_tick.elapsed() >= interval {
             // Reset `last_tick` every interval even while paused so unpausing starts a fresh period.
             last_tick = Instant::now();
             if !paused {
-                all_sockets = load_all_sockets()?;
-                proc_map = build_inode_map()?;
-                visible_sockets = refresh_visible_sockets(
-                    &all_sockets,
-                    &proc_map,
-                    filter,
-                    proto_filter,
-                    &search_query,
-                    sort_mode,
-                    &mut table_state,
-                );
+                match load_snapshot() {
+                    Ok((sockets, map)) => {
+                        all_sockets = sockets;
+                        proc_map = map;
+                        refresh_error = None;
+                        visible_sockets = refresh_visible_sockets(
+                            &all_sockets,
+                            &proc_map,
+                            &view,
+                            &visible_sockets,
+                            &mut table_state,
+                        );
+                    }
+                    // Keep showing the last good snapshot and report the failure in the header;
+                    // a transient `/proc` error should not end the session.
+                    Err(err) => refresh_error = Some(err.to_string()),
+                }
             }
         }
     }
@@ -679,10 +725,15 @@ fn main() {
         Ok(c) => c,
         Err(msg) => {
             eprintln!("{msg}");
-            // Exit code `2` signals invalid CLI usage or `--help` output.
+            // Exit code `2` signals invalid CLI usage.
             std::process::exit(2);
         }
     };
+
+    if cfg.help {
+        println!("{USAGE}");
+        return;
+    }
 
     let run_res = if cfg.once {
         print_once()
@@ -727,9 +778,94 @@ mod tests {
             cfg,
             CliConfig {
                 once: true,
-                interval_ms: 500
+                interval_ms: 500,
+                help: false,
             }
         );
+    }
+
+    #[test]
+    fn help_flag_is_success_not_error() {
+        // `--help` must not go through the error path (stderr, exit code 2).
+        for flag in ["--help", "-h"] {
+            let args = vec!["socktop".to_string(), flag.to_string()];
+            let cfg = parse_args(args).expect("help should parse successfully");
+            assert!(cfg.help);
+        }
+
+        // Unknown arguments are still errors and include the usage text.
+        let err = parse_args(vec!["socktop".to_string(), "--bogus".to_string()])
+            .expect_err("unknown flag should fail");
+        assert!(err.contains("--bogus"));
+        assert!(err.contains("usage: socktop"));
+    }
+
+    #[test]
+    fn refresh_keeps_cursor_on_same_socket_when_rows_move() {
+        let view = ViewOptions::default();
+        let map = HashMap::new();
+        let before = vec![
+            sample_socket(1000, TcpState::Listen, 1),
+            sample_socket(2000, TcpState::Listen, 2),
+            sample_socket(3000, TcpState::Listen, 3),
+        ];
+        let mut state = TableState::default();
+        let visible = refresh_visible_sockets(&before, &map, &view, &[], &mut state);
+        // Select the socket on port 3000 (row 2).
+        state.select(Some(2));
+
+        // Port 1000 closes and two new sockets appear at the top, moving port 3000 to row 3.
+        // The old behaviour kept row 2, which would now point at port 2000.
+        let after = vec![
+            sample_socket(4000, TcpState::Listen, 4),
+            sample_socket(5000, TcpState::Listen, 5),
+            sample_socket(2000, TcpState::Listen, 2),
+            sample_socket(3000, TcpState::Listen, 3),
+        ];
+        let visible = refresh_visible_sockets(&after, &map, &view, &visible, &mut state);
+        let selected = state.selected().and_then(|idx| visible.get(idx));
+        assert_eq!(selected.map(|s| s.local_addr.port()), Some(3000));
+    }
+
+    #[test]
+    fn refresh_tells_apart_sockets_that_share_inode_zero() {
+        // Kernel-held TIME-WAIT sockets all report inode 0; the cursor must not jump between them.
+        let view = ViewOptions::default();
+        let map = HashMap::new();
+        let before = vec![
+            sample_socket(1000, TcpState::TimeWait, 0),
+            sample_socket(2000, TcpState::TimeWait, 0),
+        ];
+        let mut state = TableState::default();
+        let visible = refresh_visible_sockets(&before, &map, &view, &[], &mut state);
+        state.select(Some(1));
+
+        let after = vec![
+            sample_socket(2000, TcpState::TimeWait, 0),
+            sample_socket(1000, TcpState::TimeWait, 0),
+        ];
+        let visible = refresh_visible_sockets(&after, &map, &view, &visible, &mut state);
+        let selected = state.selected().and_then(|idx| visible.get(idx));
+        assert_eq!(selected.map(|s| s.local_addr.port()), Some(2000));
+    }
+
+    #[test]
+    fn refresh_clamps_cursor_when_selected_socket_disappears() {
+        let view = ViewOptions::default();
+        let map = HashMap::new();
+        let before = vec![
+            sample_socket(1000, TcpState::Listen, 1),
+            sample_socket(2000, TcpState::Listen, 2),
+            sample_socket(3000, TcpState::Listen, 3),
+        ];
+        let mut state = TableState::default();
+        let visible = refresh_visible_sockets(&before, &map, &view, &[], &mut state);
+        state.select(Some(2));
+
+        // The selected socket closes: fall back to clamping the old row index.
+        let after = vec![sample_socket(1000, TcpState::Listen, 1)];
+        refresh_visible_sockets(&after, &map, &view, &visible, &mut state);
+        assert_eq!(state.selected(), Some(0));
     }
 
     #[test]

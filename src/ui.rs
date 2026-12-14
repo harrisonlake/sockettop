@@ -38,6 +38,8 @@ pub struct UiSnapshot<'a> {
     pub show_inspector: bool,
     /// Currently highlighted socket entry, if a table row is selected.
     pub selected_socket: Option<&'a SocketEntry>,
+    /// Error from the most recent failed refresh; the table then shows the last good snapshot.
+    pub refresh_error: Option<&'a str>,
 }
 
 /// Returns cell styling for a socket state, distinguishing UDP `UNCONN` from TCP states.
@@ -182,6 +184,14 @@ fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
         spans.push(Span::styled("LIVE", Style::default().fg(Color::Green)));
     }
 
+    // Flag stale data so a failed `/proc` read is visible instead of silently freezing the table.
+    if let Some(err) = snap.refresh_error {
+        spans.push(Span::styled(
+            format!(" | refresh failed, showing last snapshot: {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
+
     let line = Line::from(spans);
     let header = Paragraph::new(line).block(Block::default().borders(Borders::ALL).title("Status"));
     frame.render_widget(header, area);
@@ -234,7 +244,7 @@ fn render_socket_table(
 
     let table = Table::new(rows, widths)
         .header(header)
-        .block(Block::default().borders(Borders::ALL).title("TCP Sockets"))
+        .block(Block::default().borders(Borders::ALL).title("Sockets"))
         .row_highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
@@ -249,7 +259,7 @@ fn render_socket_table(
 fn render_footer(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
     let inspector_state = if snap.show_inspector { "on" } else { "off" };
     let normal_keys = format!(
-        " [↑/↓ or j/k] scroll   [/] search   [f] filter   [p] proto   [s] sort   [i] inspect ({inspector_state})   [space] pause   [q / Ctrl+C] quit"
+        " [↑k ↓j] move   [/] search   [f] filter   [p] proto   [s] sort   [i] inspect ({inspector_state})   [space] pause   [q / Ctrl+C] quit"
     );
 
     // Swap in search input controls while typing a query in the header bar.
@@ -338,6 +348,7 @@ mod tests {
             searching: false,
             show_inspector: true,
             selected_socket: Some(&sock),
+            refresh_error: None,
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
@@ -366,5 +377,38 @@ mod tests {
         assert!(rendered.contains("[::ffff:10.0.0.15]:51514"));
         assert!(rendered.contains("sshd"));
         assert!(rendered.contains("4321"));
+    }
+
+    #[test]
+    fn header_reports_refresh_error() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let proc_map = HashMap::new();
+        let snap = UiSnapshot {
+            sockets: &[],
+            proc_map: &proc_map,
+            interval_ms: 1000,
+            paused: false,
+            filter_label: "ALL",
+            proto_label: "ALL",
+            sort_label: "DEFAULT",
+            search_query: "",
+            searching: false,
+            show_inspector: false,
+            selected_socket: None,
+            refresh_error: Some("permission denied"),
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(200, 3)).unwrap();
+        terminal
+            .draw(|frame| render_header(frame, frame.area(), &snap))
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..buf.area.width)
+            .map(|x| buf[(x, 1)].symbol().to_string())
+            .collect();
+        assert!(rendered.contains("refresh failed"));
+        assert!(rendered.contains("permission denied"));
     }
 }
