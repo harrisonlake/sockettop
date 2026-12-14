@@ -64,13 +64,22 @@ fn state_style(proto: &str, state: &TcpState) -> Style {
 
 /// Renders the header summary, scrollable socket table, optional inspector, and keybind footer.
 pub fn draw_ui(frame: &mut Frame, snap: &UiSnapshot<'_>, table_state: &mut TableState) {
-    // Reserve fixed 3-row header and footer bars with a flexible body in between.
+    // Wrap the key hints first: on narrow terminals the footer grows instead of cutting them off.
+    let hints = if snap.searching {
+        SEARCH_HINTS
+    } else {
+        NORMAL_HINTS
+    };
+    let footer_lines = wrap_hints(hints, frame.area().width.saturating_sub(2) as usize);
+    let footer_height = footer_lines.len() as u16 + 2;
+
+    // Reserve a fixed 3-row header and a footer sized to its hints, with a flexible body between.
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
-            Constraint::Length(3),
+            Constraint::Length(footer_height),
         ])
         .split(frame.area());
 
@@ -89,7 +98,7 @@ pub fn draw_ui(frame: &mut Frame, snap: &UiSnapshot<'_>, table_state: &mut Table
         render_socket_table(frame, outer[1], snap, table_state);
     }
 
-    render_footer(frame, outer[2], snap);
+    render_footer(frame, outer[2], footer_lines);
 }
 
 /// Renders detailed metadata for the currently selected socket in the `[i]` inspector pane.
@@ -255,21 +264,56 @@ fn render_socket_table(
     frame.render_stateful_widget(table, area, table_state);
 }
 
-/// Draws context-sensitive keybind hints for normal navigation or active search input.
-fn render_footer(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
-    let inspector_state = if snap.show_inspector { "on" } else { "off" };
-    let normal_keys = format!(
-        " [↑k ↓j] move   [/] search   [f] filter   [p] proto   [s] sort   [i] inspect ({inspector_state})   [space] pause   [q / Ctrl+C] quit"
-    );
+/// Key hints shown in normal mode. Each arrow is paired with its letter (`↑` with `k`, `↓` with
+/// `j`); `Ctrl+C` also quits but is left out to save space.
+const NORMAL_HINTS: &[&str] = &[
+    "[↑k ↓j] move",
+    "[/] search",
+    "[f] filter",
+    "[p] proto",
+    "[s] sort",
+    "[i] inspect",
+    "[space] pause",
+    "[q] quit",
+];
 
-    // Swap in search input controls while typing a query in the header bar.
-    let text = if snap.searching {
-        " [type] filter query   [Backspace] delete   [Enter] apply   [Esc] clear & cancel"
-    } else {
-        normal_keys.as_str()
-    };
+/// Key hints shown while typing a search query.
+const SEARCH_HINTS: &[&str] = &[
+    "[type] query",
+    "[Bksp] delete",
+    "[Enter] apply",
+    "[Esc] clear",
+];
 
-    let footer = Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("Keys"));
+/// Packs key hints into as few lines as fit in `width` columns, never splitting a single hint.
+fn wrap_hints(hints: &[&str], width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0;
+
+    for hint in hints {
+        let hint_width = hint.chars().count();
+        // Lines start with one space of padding; hints on the same line are two spaces apart.
+        let separator = if current.is_empty() { 1 } else { 2 };
+        if !current.is_empty() && current_width + separator + hint_width > width {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        let separator = if current.is_empty() { " " } else { "  " };
+        current.push_str(separator);
+        current.push_str(hint);
+        current_width += separator.len() + hint_width;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Draws the context-sensitive key hints already wrapped to the footer's width.
+fn render_footer(frame: &mut Frame, area: Rect, lines: Vec<String>) {
+    let lines: Vec<Line> = lines.into_iter().map(Line::from).collect();
+    let footer = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title("Keys"));
     frame.render_widget(footer, area);
 }
 
@@ -410,5 +454,24 @@ mod tests {
             .collect();
         assert!(rendered.contains("refresh failed"));
         assert!(rendered.contains("permission denied"));
+    }
+
+    #[test]
+    fn wraps_key_hints_without_splitting_them() {
+        // Wide terminal: everything on one line.
+        let wide = wrap_hints(NORMAL_HINTS, 200);
+        assert_eq!(wide.len(), 1);
+        assert!(wide[0].contains("[q] quit"));
+
+        // Narrow terminal: several lines, none wider than the limit, every hint intact.
+        let narrow = wrap_hints(NORMAL_HINTS, 40);
+        assert!(narrow.len() > 1);
+        for line in &narrow {
+            assert!(line.chars().count() <= 40, "line too wide: {line:?}");
+        }
+        let joined = narrow.join("  ");
+        for hint in NORMAL_HINTS {
+            assert!(joined.contains(hint), "hint split or missing: {hint}");
+        }
     }
 }
