@@ -3,7 +3,7 @@
 //! Keeps drawing logic separate from `/proc` parsing and event handling so layout
 //! changes stay isolated in one place.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -12,7 +12,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
 use crate::net_sockets::{
-    MIN_ADDR_WIDTH, SocketEntry, TcpState, display_state_for_proto, format_socket_addr,
+    MIN_ADDR_WIDTH, SocketEntry, SocketKey, TcpState, display_state_for_proto, format_socket_addr,
+    socket_key,
 };
 use crate::proc_map::{InodeMap, owner_label, primary_owner};
 use crate::users::format_user;
@@ -47,6 +48,13 @@ pub struct UiSnapshot<'a> {
     pub refresh_error: Option<&'a str>,
     /// Width wanted for the LOCAL and REMOTE columns; [`fit_address_width`] caps it to the terminal.
     pub addr_width: usize,
+    /// Number of sockets whose owner is hidden, while the brief launch hint is showing; `None`
+    /// once it has expired or when nothing is hidden.
+    pub hidden_owner_hint: Option<usize>,
+    /// `true` when running as root, so the inspector does not suggest `sudo`.
+    pub as_root: bool,
+    /// Connections opened in the last few seconds, marked with a dot and shown in bold.
+    pub new_sockets: &'a HashSet<SocketKey>,
 }
 
 /// Returns cell styling for a socket state, distinguishing UDP `UNCONN` from TCP states.
@@ -73,7 +81,37 @@ fn state_style(proto: &str, state: &TcpState) -> Style {
 ///
 /// Returns how many table rows fit on screen, which the event loop uses as the page size for
 /// `PgUp` / `PgDn`.
-pub fn draw_ui(frame: &mut Frame, snap: &UiSnapshot<'_>, table_state: &mut TableState) -> usize {
+/// Where the socket table was drawn, for paging and mouse clicks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TableLayout {
+    /// Number of socket rows visible at once (one page for `PgUp`/`PgDn`), at least 1.
+    pub page_rows: usize,
+    /// Screen area of the table, including its border and column header.
+    pub area: Rect,
+}
+
+/// Returns the index into the visible rows of the socket clicked at (`column`, `row`), or
+/// `None` when the click was on the border, the column header, or empty space below the rows.
+///
+/// `offset` is the first row scrolled into view ([`TableState::offset`]) and `len` the number of
+/// visible rows.
+pub fn clicked_row(table: Rect, offset: usize, len: usize, column: u16, row: u16) -> Option<usize> {
+    // Data rows start below the top border and column header, and stop above the bottom border.
+    let first_row = table.y + 2;
+    let inside_x = column > table.x && column < table.right().saturating_sub(1);
+    let inside_y = row >= first_row && row < table.bottom().saturating_sub(1);
+    if !(inside_x && inside_y) {
+        return None;
+    }
+    let index = offset + usize::from(row - first_row);
+    (index < len).then_some(index)
+}
+
+pub fn draw_ui(
+    frame: &mut Frame,
+    snap: &UiSnapshot<'_>,
+    table_state: &mut TableState,
+) -> TableLayout {
     // Wrap the key hints first: on narrow terminals the footer grows instead of cutting them off.
     let hints = if snap.searching {
         SEARCH_HINTS
@@ -114,8 +152,11 @@ pub fn draw_ui(frame: &mut Frame, snap: &UiSnapshot<'_>, table_state: &mut Table
 
     render_footer(frame, outer[2], footer_lines);
 
-    // Two border rows and the column header row are not socket rows.
-    usize::from(table_area.height.saturating_sub(3)).max(1)
+    TableLayout {
+        // Two border rows and the column header row are not socket rows.
+        page_rows: usize::from(table_area.height.saturating_sub(3)).max(1),
+        area: table_area,
+    }
 }
 
 /// Maximum number of additional owners listed in the inspector before collapsing to a count.
@@ -127,6 +168,28 @@ fn format_bytes(bytes: u32) -> String {
         0..1024 => format!("{bytes} B"),
         1024..1_048_576 => format!("{:.1} KiB", f64::from(bytes) / 1024.0),
         _ => format!("{:.1} MiB", f64::from(bytes) / 1_048_576.0),
+    }
+}
+
+/// Explains in the inspector why a socket has no owner.
+fn missing_owner_text(inode: u64, as_root: bool) -> &'static str {
+    if inode == 0 {
+        // Kernel-held sockets such as TIME-WAIT belong to no process at all.
+        "none (kernel-held socket, such as TIME-WAIT)"
+    } else if as_root {
+        // Root can read every process, so the owner most likely exited between the two reads.
+        "unknown (the process exited or could not be read)"
+    } else {
+        "hidden: owned by another user (run with sudo to see it)"
+    }
+}
+
+/// Formats the brief launch hint, such as `12 owners hidden - run with sudo to see them`.
+fn hidden_owner_hint_text(count: usize) -> String {
+    if count == 1 {
+        "1 owner hidden - run with sudo to see it".to_string()
+    } else {
+        format!("{count} owners hidden - run with sudo to see them")
     }
 }
 
@@ -187,11 +250,9 @@ fn inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
         .map(Vec::as_slice)
         .unwrap_or_default();
     let Some((first, others)) = owners.split_first() else {
-        // Kernel-held sockets (such as TIME-WAIT) have no owner; other users' processes are hidden
-        // without root.
         lines.push(Line::from(vec![
             label("Process: "),
-            Span::raw("unmapped (kernel-held, or owned by another user)"),
+            Span::raw(missing_owner_text(sock.inode, snap.as_root)),
         ]));
         return lines;
     };
@@ -283,6 +344,14 @@ fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
         spans.push(Span::styled("LIVE", Style::default().fg(Color::Green)));
     }
 
+    // Briefly explain the `-` rows after launch; the inspector explains them after that.
+    if let Some(count) = snap.hidden_owner_hint {
+        spans.push(Span::styled(
+            format!(" | {}", hidden_owner_hint_text(count)),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+
     // Flag stale data so a failed `/proc` read is visible instead of silently freezing the table.
     if let Some(err) = snap.refresh_error {
         spans.push(Span::styled(
@@ -296,16 +365,17 @@ fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
     frame.render_widget(header, area);
 }
 
-/// Fixed widths of the table's other columns.
+/// Fixed widths of the table's other columns. The first holds the `●` marking new connections.
+const NEW_MARK_WIDTH: u16 = 1;
 const PROTO_WIDTH: u16 = 7;
 const STATE_WIDTH: u16 = 13;
 const PID_WIDTH: u16 = 9;
 const PROCESS_MIN_WIDTH: u16 = 12;
 
 /// Everything in a table row except the two address columns: borders (2), the `▸ ` selection
-/// marker (2), one space between each of the six columns (5), and the other columns.
+/// marker (2), one space between each of the seven columns (6), and the other columns.
 const NON_ADDRESS_WIDTH: u16 =
-    2 + 2 + 5 + PROTO_WIDTH + STATE_WIDTH + PID_WIDTH + PROCESS_MIN_WIDTH;
+    2 + 2 + 6 + NEW_MARK_WIDTH + PROTO_WIDTH + STATE_WIDTH + PID_WIDTH + PROCESS_MIN_WIDTH;
 
 /// Caps the wanted address column width so both address columns fit in a table `table_width`
 /// wide without squeezing the PROCESS column below its minimum.
@@ -325,7 +395,7 @@ fn render_socket_table(
     snap: &UiSnapshot<'_>,
     table_state: &mut TableState,
 ) {
-    let header_cells = ["PROTO", "STATE", "LOCAL", "REMOTE", "PID", "PROCESS"]
+    let header_cells = ["", "PROTO", "STATE", "LOCAL", "REMOTE", "PID", "PROCESS"]
         .into_iter()
         .map(|h| {
             Cell::from(h).style(
@@ -342,7 +412,18 @@ fn render_socket_table(
             primary_owner(snap.proc_map, sock.inode).map_or("-".to_string(), |p| p.pid.to_string());
         let proc_name = owner_label(snap.proc_map, sock.inode).unwrap_or_else(|| "-".to_string());
 
+        // Mark connections opened in the last few seconds; their whole row is bold.
+        let (mark, row_style) = if snap.new_sockets.contains(&socket_key(sock)) {
+            (
+                Cell::from("●").style(Style::default().fg(Color::Green)),
+                Style::default().add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (Cell::from(""), Style::default())
+        };
+
         Row::new(vec![
+            mark,
             Cell::from(sock.proto),
             Cell::from(display_state_for_proto(sock.proto, sock.state))
                 .style(state_style(sock.proto, &sock.state)),
@@ -351,10 +432,12 @@ fn render_socket_table(
             Cell::from(pid_str),
             Cell::from(proc_name),
         ])
+        .style(row_style)
     });
 
     let addr_width = fit_address_width(snap.addr_width, area.width);
     let widths = [
+        Constraint::Length(NEW_MARK_WIDTH),
         Constraint::Length(PROTO_WIDTH),
         Constraint::Length(STATE_WIDTH),
         Constraint::Length(addr_width),
@@ -521,6 +604,9 @@ mod tests {
             selected_socket: Some(&sock),
             refresh_error: None,
             addr_width: MIN_ADDR_WIDTH,
+            hidden_owner_hint: None,
+            as_root: false,
+            new_sockets: &HashSet::new(),
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
@@ -584,6 +670,9 @@ mod tests {
             selected_socket: None,
             refresh_error: Some("permission denied"),
             addr_width: MIN_ADDR_WIDTH,
+            hidden_owner_hint: None,
+            as_root: false,
+            new_sockets: &HashSet::new(),
         };
 
         let mut terminal = Terminal::new(TestBackend::new(200, 3)).unwrap();
@@ -629,8 +718,8 @@ mod tests {
             MAX_ADDR_WIDTH as u16
         );
 
-        // 120 columns leaves (120 - 50) / 2 = 35 per address column.
-        assert_eq!(fit_address_width(MAX_ADDR_WIDTH, 120), 35);
+        // 120 columns leaves (120 - 52) / 2 = 34 per address column.
+        assert_eq!(fit_address_width(MAX_ADDR_WIDTH, 120), 34);
         assert_eq!(fit_address_width(30, 120), 30);
 
         // Too narrow even for IPv4: fall back to the original 22.
@@ -670,6 +759,9 @@ mod tests {
             selected_socket: None,
             refresh_error: None,
             addr_width: crate::net_sockets::address_column_width(std::slice::from_ref(&sock)),
+            hidden_owner_hint: None,
+            as_root: false,
+            new_sockets: &HashSet::new(),
         };
 
         let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
@@ -684,5 +776,109 @@ mod tests {
             .collect();
         // With the old fixed 22-character column this was cut to "[2a00:1450:4009:81f::2".
         assert!(row.contains(addr), "address cut off: {row:?}");
+    }
+
+    #[test]
+    fn explains_missing_owners() {
+        assert_eq!(
+            missing_owner_text(0, false),
+            "none (kernel-held socket, such as TIME-WAIT)"
+        );
+        assert_eq!(
+            missing_owner_text(42, false),
+            "hidden: owned by another user (run with sudo to see it)"
+        );
+        // Root never gets told to use sudo.
+        assert_eq!(
+            missing_owner_text(42, true),
+            "unknown (the process exited or could not be read)"
+        );
+    }
+
+    #[test]
+    fn hint_text_handles_singular_and_plural() {
+        assert_eq!(
+            hidden_owner_hint_text(1),
+            "1 owner hidden - run with sudo to see it"
+        );
+        assert_eq!(
+            hidden_owner_hint_text(12),
+            "12 owners hidden - run with sudo to see them"
+        );
+    }
+
+    #[test]
+    fn marks_new_connections_with_a_dot() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let make = |port: u16, inode: u64| SocketEntry {
+            proto: "tcp",
+            local_addr: format!("127.0.0.1:{port}").parse().unwrap(),
+            remote_addr: "0.0.0.0:0".parse().unwrap(),
+            state: TcpState::Listen,
+            uid: 0,
+            inode,
+            tx_queue: 0,
+            rx_queue: 0,
+        };
+        let sockets = [make(1000, 1), make(2000, 2)];
+        let new = HashSet::from([socket_key(&sockets[1])]);
+        let proc_map = HashMap::new();
+        let user_names = HashMap::new();
+        let snap = UiSnapshot {
+            sockets: &sockets,
+            proc_map: &proc_map,
+            user_names: &user_names,
+            interval_ms: 1000,
+            paused: false,
+            filter_label: "ALL",
+            proto_label: "ALL",
+            sort_label: "DEFAULT",
+            search_query: "",
+            searching: false,
+            show_inspector: false,
+            selected_socket: None,
+            refresh_error: None,
+            addr_width: MIN_ADDR_WIDTH,
+            hidden_owner_hint: None,
+            as_root: false,
+            new_sockets: &new,
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 6)).unwrap();
+        let mut state = TableState::default();
+        terminal
+            .draw(|frame| render_socket_table(frame, frame.area(), &snap, &mut state))
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let row = |y: u16| -> String {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect()
+        };
+        // Rows start at y = 2, after the border and the column header.
+        assert!(!row(2).contains('●'), "old socket marked: {:?}", row(2));
+        assert!(row(3).contains('●'), "new socket not marked: {:?}", row(3));
+        assert!(row(3).contains("127.0.0.1:2000"));
+    }
+
+    #[test]
+    fn maps_clicks_to_rows() {
+        // A table at (0, 3), 40 wide and 10 tall: border at y = 3, header at y = 4, rows at
+        // y = 5..=11, bottom border at y = 12.
+        let table = Rect::new(0, 3, 40, 10);
+        assert_eq!(clicked_row(table, 0, 50, 10, 5), Some(0));
+        assert_eq!(clicked_row(table, 0, 50, 10, 11), Some(6));
+        // Scrolled down by 20 rows.
+        assert_eq!(clicked_row(table, 20, 50, 10, 6), Some(21));
+        // Border, column header, and outside the table.
+        assert_eq!(clicked_row(table, 0, 50, 10, 3), None);
+        assert_eq!(clicked_row(table, 0, 50, 10, 4), None);
+        assert_eq!(clicked_row(table, 0, 50, 10, 12), None);
+        assert_eq!(clicked_row(table, 0, 50, 0, 5), None);
+        assert_eq!(clicked_row(table, 0, 50, 39, 5), None);
+        // Empty space below the last of only three rows.
+        assert_eq!(clicked_row(table, 0, 3, 10, 8), None);
     }
 }

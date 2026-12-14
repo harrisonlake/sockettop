@@ -1,6 +1,6 @@
 # socktop
 
-A terminal-based network socket monitor for Linux built in Rust with `ratatui` and `crossterm`. `socktop` reads `/proc/net/{tcp,tcp6,udp,udp6}` and maps socket inodes to owning processes via `/proc/<pid>/fd`, offering both a one-shot stdout snapshot (`--once`) and an interactive terminal UI.
+A terminal-based network socket monitor for Linux built in Rust with `ratatui` and `crossterm`. `socktop` reads `/proc/net/{tcp,tcp6,udp,udp6}` and maps socket inodes to owning processes via `/proc/<pid>/fd`, offering an interactive terminal UI as well as one-shot snapshots as a plain-text table (`--once`) or JSON (`--json`).
 
 <img width="1920" height="1163" alt="socktop-preview" src="https://github.com/user-attachments/assets/60dc049a-66aa-4819-93d4-74a50ebcef0b" />
 
@@ -9,19 +9,25 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **Protocol & State Coverage:** Monitors `tcp`, `tcp6`, `udp`, and `udp6` sockets, decoding little-endian hex addresses/ports and formatting unconnected UDP sockets as `UNCONN`.
 * **Fits Long IPv6 Addresses:** The `LOCAL` and `REMOTE` columns widen to fit the longest address (up to 47 characters, a full IPv6 address with port). In the TUI they only grow during a session, so the table does not jump sideways as connections come and go, and they never squeeze out the `PROCESS` column on narrower terminals.
 * **Live Filtering, Search & Sorting:** Cycle state filters (`f`), filter by protocol (`p`), search interactively (`/`) across process names, PIDs, IP addresses, exact ports, protocol, and state, and sort (`s`) by local port, remote port, or PID.
+* **Filter Flags:** `--proto`, `--state`, and `--search` filter `--once` and `--json` output, and set where the interactive view starts (`socktop --search nginx` opens already filtered). Combinations that can never match, such as `--proto udp --state listen`, are refused with an explanation.
+* **New Connections Highlighted:** Connections opened since the previous refresh are marked with a green `●` and shown in bold for three seconds. Sockets already open at launch are not marked.
+* **Mouse Support:** The scroll wheel moves the selection three rows at a time, and clicking a row selects it. Hold `Shift` to select text with the mouse as usual.
+* **Honest About Hidden Owners:** Without root, Linux hides which process owns another user's socket. For five seconds after launch the header says how many owners are hidden (`12 owners hidden - run with sudo to see them`), and the inspector explains each `-` row: hidden by permissions, or a kernel-held socket such as `TIME-WAIT` that has no owner at all. `--json` reports the same count as `hidden_owners`.
 * **Socket Inspector (`[i]`):** Toggle a detail pane for the selected row showing protocol, state, owning user (name from `/etc/passwd` and `UID`), `inode`, local/remote endpoints (with the exact kernel form when it differs, such as IPv4-mapped IPv6 `::ffff:x.x.x.x`), send/receive queue sizes, and the owning process with its full command line.
 * **Shared Sockets:** When several processes hold the same socket (for example a forking server such as `nginx` or `sshd`), the table shows the lowest PID with a `(+N)` count, the inspector lists the others, and search matches any of them.
 * **Pause & Snapshot Modes:** Pause live polling (`Space`) to inspect a static view, set custom refresh intervals (`--interval-ms <ms>`), or print a single plain-text table and exit (`--once`).
+* **JSON Output for Scripts:** `--json` prints one snapshot as JSON and exits: every socket with its protocol, state, endpoints, user, inode, queue sizes, and all owning processes with their command lines, ready to pipe into `jq`.
 * **Testability:** Pure UI snapshot rendering (`UiSnapshot`) and `ratatui::backend::TestBackend` tests verify layouts and inspector output without requiring a live terminal.
 
 ## Architecture
 
-`socktop` is organized into five focused modules:
+`socktop` is organized into six focused modules:
 
-* **`src/main.rs`:** Parses CLI flags (`--once`, `--interval-ms`, `--help`), manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
+* **`src/main.rs`:** Parses CLI flags (`--once`, `--json`, the filter flags, `--interval-ms`, `--version`, `--help`), tracks newly opened connections, handles keyboard and mouse input, manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
 * **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
 * **`src/proc_map.rs`:** Walks `/proc/<pid>/fd` to parse `socket:[<inode>]` symlinks and reads `/proc/<pid>/comm` and `/proc/<pid>/cmdline`, building an inode-to-owners lookup map (every `ProcessInfo` holding the socket, lowest PID first) while tolerating exiting or restricted processes.
-* **`src/users.rs`:** Parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
+* **`src/users.rs`:** Detects whether `socktop` runs as root, and parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
+* **`src/json.rs`:** Formats a snapshot as JSON for `--json`, written by hand (with full string escaping) to keep `socktop` at two dependencies.
 * **`src/ui.rs`:** Renders the status header, scrollable socket table, optional `[i]` socket inspector pane, and context-sensitive footer using `ratatui`.
 
 ## Installation & Usage
@@ -41,6 +47,38 @@ cargo run -- --interval-ms 500
 # Print a single socket snapshot to stdout and exit
 cargo run -- --once
 
+# Print a single snapshot as JSON and exit
+cargo run -- --json
+
+# Only listening TCP sockets, as a table
+cargo run -- --once --proto tcp --state listen
+
+# Start the interactive view already searching for nginx
+cargo run -- --search nginx
+
+# Show the version
+cargo run -- --version
+```
+
+### JSON Output
+
+`--json` prints one object with a `hidden_owners` count and a `sockets` array, one socket per line. The `--proto`, `--state`, and `--search` flags filter it.
+
+```json
+{"hidden_owners": 0, "sockets": [
+  {"proto": "tcp", "state": "LISTEN", "local": {"address": "127.0.0.1", "port": 8080}, "remote": {"address": "0.0.0.0", "port": 0}, "uid": 1000, "user": "alice", "inode": 42100, "tx_queue": 0, "rx_queue": 0, "owners": [{"pid": 1200, "name": "python3", "cmdline": "python3 -m http.server 8080"}]}
+]}
+```
+
+* `state` uses the same labels as the table (`ESTABLISHED`, `LISTEN`, `UNCONN`, ...).
+* `address` is shown as in the table: IPv4-mapped IPv6 is unwrapped to plain IPv4.
+* `user` is `null` when the UID has no entry in `/etc/passwd`; `cmdline` is `null` for kernel threads.
+* `hidden_owners` counts the listed sockets whose owner exists but could not be read because it belongs to another user; running with `sudo` reveals them.
+* `owners` lists every process holding the socket, lowest PID first, and is empty when the owner is hidden or the socket is kernel-held (such as `TIME-WAIT`).
+
+```bash
+# Every listening TCP port and the program behind it
+socktop --json --proto tcp --state listen | jq -r '.sockets[] | "\(.local.port)\t\(.owners[0].name // "-")"'
 ```
 
 ### Format, Lint & Test
@@ -65,6 +103,8 @@ cargo fmt && cargo clippy && cargo test
 | `Space` | Normal | Pause or resume `/proc` polling |
 | `Esc` | Normal | Clear active search query (when non-empty) |
 | `q` or `Ctrl+C` | Normal | Quit `socktop` and restore terminal state |
+| Scroll wheel | Any | Move the selection three rows up / down |
+| Left click | Any | Select the clicked row |
 | Type / `Backspace` | Search | Edit search query and update matching rows live |
 | `Enter` | Search | Keep search query and return to normal navigation |
 | `Esc` | Search | Clear search query and exit search mode |
@@ -72,4 +112,4 @@ cargo fmt && cargo clippy && cargo test
 ## Permissions & Platform Notes
 
 * **Linux `/proc` Requirement:** `socktop` relies on Linux's `/proc/net/*` and `/proc/<pid>/fd` pseudo-filesystems and is intended for Linux systems.
-* **Unmapped Sockets & Process Visibility:** Sockets without an active owning process (such as `TIME-WAIT` sockets) or sockets belonging to processes owned by other users may show `-` in the table and `unmapped / permission denied` in the inspector unless `socktop` runs with sufficient privileges (for example via `sudo` or appropriate capabilities).
+* **Unmapped Sockets & Process Visibility:** Sockets without an active owning process (such as `TIME-WAIT` sockets) or sockets belonging to processes owned by other users show `-` in the table, and the inspector says which of the two it is, unless `socktop` runs with sufficient privileges (for example via `sudo` or appropriate capabilities).

@@ -137,6 +137,22 @@ pub struct SocketEntry {
     pub rx_queue: u32,
 }
 
+/// Identifies one socket across refreshes.
+///
+/// The inode alone is not unique: kernel-held sockets such as `TIME-WAIT` all report inode `0`,
+/// so the protocol and both endpoints are part of the key.
+pub type SocketKey = (&'static str, SocketAddr, SocketAddr, u64);
+
+/// Builds the [`SocketKey`] for `entry`.
+pub fn socket_key(entry: &SocketEntry) -> SocketKey {
+    (
+        entry.proto,
+        entry.local_addr,
+        entry.remote_addr,
+        entry.inode,
+    )
+}
+
 /// Decodes the `tx_queue:rx_queue` column (two 8-digit hex values) into byte counts.
 fn parse_queues(token: &str) -> Result<(u32, u32), String> {
     let (tx_hex, rx_hex) = token

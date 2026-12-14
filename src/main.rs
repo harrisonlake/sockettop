@@ -4,17 +4,21 @@
 //! `crossterm` terminal view with filtering, sorting, scrolling, inspector toggle,
 //! and pause controls.
 
+mod json;
 mod net_sockets;
 mod proc_map;
 mod ui;
 mod users;
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -24,21 +28,29 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
 
 use net_sockets::{
-    SocketEntry, TcpState, address_column_width, display_state_for_proto, format_socket_addr,
-    parse_proc_net_tcp, parse_proc_net_tcp6, parse_proc_net_udp, parse_proc_net_udp6,
+    SocketEntry, SocketKey, TcpState, address_column_width, display_state_for_proto,
+    format_socket_addr, parse_proc_net_tcp, parse_proc_net_tcp6, parse_proc_net_udp,
+    parse_proc_net_udp6, socket_key,
 };
-use proc_map::{InodeMap, build_inode_map, owner_label, primary_owner};
-use ui::{UiSnapshot, draw_ui};
+use proc_map::{InodeMap, build_inode_map, count_hidden_owners, owner_label, primary_owner};
+use ui::{TableLayout, UiSnapshot, clicked_row, draw_ui};
 
 /// Command-line configuration controlling output mode and refresh cadence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliConfig {
     /// Prints a single plain-text table to stdout and exits when `true`.
     once: bool,
+    /// Prints a single JSON snapshot to stdout and exits when `true`; takes precedence over `once`.
+    json: bool,
     /// Target refresh interval in milliseconds in interactive mode.
     interval_ms: u64,
     /// Prints usage to stdout and exits successfully when `true` (`--help` / `-h`).
     help: bool,
+    /// Prints the version to stdout and exits successfully when `true` (`--version` / `-V`).
+    version: bool,
+    /// Filters from `--proto`, `--state`, and `--search`: applied to `--once` and `--json`
+    /// output, and the starting filters of the interactive view.
+    view: ViewOptions,
 }
 
 impl Default for CliConfig {
@@ -46,19 +58,29 @@ impl Default for CliConfig {
     fn default() -> Self {
         Self {
             once: false,
+            json: false,
             interval_ms: 1000,
             help: false,
+            version: false,
+            view: ViewOptions::default(),
         }
     }
 }
 
 /// Usage text printed by `--help` (stdout) and after invalid arguments (stderr).
 const USAGE: &str = "\
-usage: socktop [--once] [--interval-ms <ms>]
+usage: socktop [--once | --json] [--proto <p>] [--state <s>] [--search <text>] [--interval-ms <ms>]
 
   --once              print one plain-text snapshot to stdout and exit
+  --json              print one snapshot as JSON to stdout and exit
+  --proto <p>         show only all, tcp, or udp sockets
+  --state <s>         show only all, established, listen, close-wait, time-wait, or unconn sockets
+  --search <text>     show only sockets matching text: process, PID, address, port, protocol, or state
   --interval-ms <ms>  refresh interval for the interactive view (default 1000)
-  -h, --help          show this help";
+  -V, --version       show the version
+  -h, --help          show this help
+
+In the interactive view the filters are where it starts; change them with f, p, and /.";
 
 /// Filter mode applied to socket entries before rendering the TUI table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +100,31 @@ enum SocketFilter {
 }
 
 impl SocketFilter {
+    /// Parses a `--state` value, ignoring case: the header labels such as `listen` or `time-wait`.
+    fn from_cli(value: &str) -> Option<Self> {
+        let value = value.to_ascii_uppercase();
+        [
+            Self::All,
+            Self::Established,
+            Self::Listen,
+            Self::CloseWait,
+            Self::TimeWait,
+            Self::Unconn,
+        ]
+        .into_iter()
+        .find(|filter| filter.label() == value)
+    }
+
+    /// Returns `true` if this state can match sockets of `proto`, mirroring the `f` key's cycle:
+    /// UDP sockets are never `LISTEN`, `CLOSE-WAIT`, or `TIME-WAIT`, and TCP sockets never `UNCONN`.
+    fn applies_to(self, proto: ProtoFilter) -> bool {
+        match proto {
+            ProtoFilter::All => true,
+            ProtoFilter::Tcp => self != Self::Unconn,
+            ProtoFilter::Udp => matches!(self, Self::All | Self::Established | Self::Unconn),
+        }
+    }
+
     /// Cycles through state filters appropriate for the active protocol mode.
     fn next_for_proto(self, proto: ProtoFilter) -> Self {
         match proto {
@@ -155,6 +202,16 @@ enum ProtoFilter {
 }
 
 impl ProtoFilter {
+    /// Parses a `--proto` value, ignoring case: `all`, `tcp`, or `udp`.
+    fn from_cli(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "tcp" => Some(Self::Tcp),
+            "udp" => Some(Self::Udp),
+            _ => None,
+        }
+    }
+
     /// Cycles through protocol filter modes when pressing `p`.
     fn next(self) -> Self {
         match self {
@@ -303,10 +360,25 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--once" => cfg.once = true,
+            "--json" => cfg.json = true,
+            "--proto" => {
+                let val = flag_value(&mut iter, "--proto")?;
+                cfg.view.proto_filter = ProtoFilter::from_cli(&val).ok_or_else(|| {
+                    format!("invalid --proto value '{val}': expected all, tcp, or udp")
+                })?;
+            }
+            "--state" => {
+                let val = flag_value(&mut iter, "--state")?;
+                cfg.view.state_filter = SocketFilter::from_cli(&val).ok_or_else(|| {
+                    format!(
+                        "invalid --state value '{val}': expected all, established, listen, \
+                         close-wait, time-wait, or unconn"
+                    )
+                })?;
+            }
+            "--search" => cfg.view.search_query = flag_value(&mut iter, "--search")?,
             "--interval-ms" => {
-                let Some(val) = iter.next() else {
-                    return Err("--interval-ms requires a value".to_string());
-                };
+                let val = flag_value(&mut iter, "--interval-ms")?;
                 let parsed = val
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --interval-ms value '{val}'"))?;
@@ -316,16 +388,36 @@ where
                 }
                 cfg.interval_ms = parsed;
             }
-            // Stop parsing: help wins over any other flags and is not an error.
+            // Stop parsing: help and version win over any other flags and are not errors.
             "--help" | "-h" => {
                 cfg.help = true;
+                return Ok(cfg);
+            }
+            "--version" | "-V" => {
+                cfg.version = true;
                 return Ok(cfg);
             }
             other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
         }
     }
 
+    // Reject combinations that can never match, such as `--proto udp --state listen`, rather
+    // than printing an empty table with no explanation.
+    if !cfg.view.state_filter.applies_to(cfg.view.proto_filter) {
+        return Err(format!(
+            "--state {} never matches --proto {} sockets",
+            cfg.view.state_filter.label().to_ascii_lowercase(),
+            cfg.view.proto_filter.label().to_ascii_lowercase()
+        ));
+    }
+
     Ok(cfg)
+}
+
+/// Takes the value following `flag`, or explains that it is missing.
+fn flag_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    iter.next()
+        .ok_or_else(|| format!("{flag} requires a value"))
 }
 
 /// Formats active sockets and matched process names into a plain-text table for `--once`.
@@ -360,10 +452,27 @@ fn format_socket_table(sockets: &[SocketEntry], proc_map: &InodeMap) -> String {
     out
 }
 
+/// Applies the `--proto`, `--state`, and `--search` filters to a one-shot snapshot.
+fn filtered_snapshot(
+    sockets: &[SocketEntry],
+    proc_map: &InodeMap,
+    view: &ViewOptions,
+) -> Vec<SocketEntry> {
+    let mut visible = apply_filters(
+        sockets,
+        proc_map,
+        view.state_filter,
+        view.proto_filter,
+        &view.search_query,
+    );
+    sort_sockets(&mut visible, proc_map, view.sort_mode);
+    visible
+}
+
 /// Prints a single plain-text snapshot to stdout.
-fn print_once() -> io::Result<()> {
-    let sockets = load_all_sockets()?;
+fn print_once(view: &ViewOptions) -> io::Result<()> {
     let proc_map = build_inode_map()?;
+    let sockets = filtered_snapshot(&load_all_sockets()?, &proc_map, view);
     let rendered = format_socket_table(&sockets, &proc_map);
 
     // Lock stdout for a single buffered write and flush before exiting.
@@ -372,10 +481,26 @@ fn print_once() -> io::Result<()> {
     stdout.flush()
 }
 
+/// Prints a single JSON snapshot to stdout for scripts (see [`json::format_sockets_json`]).
+fn print_json(view: &ViewOptions) -> io::Result<()> {
+    let proc_map = build_inode_map()?;
+    let sockets = filtered_snapshot(&load_all_sockets()?, &proc_map, view);
+    let user_names = users::load_user_names(Path::new("/etc/passwd"));
+    let rendered = json::format_sockets_json(&sockets, &proc_map, &user_names);
+
+    let mut stdout = io::stdout().lock();
+    write!(stdout, "{rendered}")?;
+    stdout.flush()
+}
+
 /// Restores normal terminal mode and leaves the alternate screen buffer.
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()
 }
 
@@ -388,23 +513,29 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
         // Best effort only: errors here cannot be reported anywhere useful.
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
         default_hook(info);
     }));
 }
 
 /// Runs the interactive TUI loop until the user quits (`q` or `Ctrl+C`) or an I/O error occurs.
-fn run_tui(interval_ms: u64) -> io::Result<()> {
+fn run_tui(interval_ms: u64, view: ViewOptions) -> io::Result<()> {
     install_panic_hook();
 
     // Enter raw mode and alternate screen before starting the event loop.
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    // Mouse capture delivers scroll and click events; terminals still select text with Shift held.
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = event_loop(&mut terminal, Duration::from_millis(interval_ms));
+    let result = event_loop(&mut terminal, Duration::from_millis(interval_ms), view);
 
     // Always attempt cleanup even if `event_loop` returned an error.
     let cleanup_res = restore_terminal(&mut terminal);
@@ -514,22 +645,6 @@ impl Default for ViewOptions {
     }
 }
 
-/// Identifies one socket across refreshes.
-///
-/// The inode alone is not unique: kernel-held sockets such as `TIME-WAIT` all report inode `0`,
-/// so the protocol and both endpoints are part of the key.
-type SocketKey = (&'static str, SocketAddr, SocketAddr, u64);
-
-/// Builds the [`SocketKey`] used to find the selected socket again after a rebuild.
-fn socket_key(entry: &SocketEntry) -> SocketKey {
-    (
-        entry.proto,
-        entry.local_addr,
-        entry.remote_addr,
-        entry.inode,
-    )
-}
-
 /// Rebuilds the visible rows from `all_sockets` using `view`, keeping the cursor on the same socket.
 ///
 /// `previous` is the row list the current selection index refers to. If the selected socket is
@@ -572,14 +687,71 @@ fn load_snapshot() -> io::Result<(Vec<SocketEntry>, InodeMap)> {
     Ok((load_all_sockets()?, build_inode_map()?))
 }
 
+/// Rows the selection moves per scroll-wheel step.
+const MOUSE_SCROLL_ROWS: isize = 3;
+
+/// How long a newly opened connection stays marked in the table.
+const NEW_SOCKET_HIGHLIGHT: Duration = Duration::from_secs(3);
+
+/// Remembers which sockets each refresh added, so the table can mark new connections briefly.
+struct NewSockets {
+    /// Every socket in the latest snapshot.
+    seen: HashSet<SocketKey>,
+    /// When each recently added socket first appeared; pruned once its highlight has expired.
+    first_seen: HashMap<SocketKey, Instant>,
+}
+
+impl NewSockets {
+    /// Starts from the launch snapshot. Those sockets already existed, so none of them is new:
+    /// otherwise every row would light up at launch.
+    fn new(initial: &[SocketEntry]) -> Self {
+        Self {
+            seen: initial.iter().map(socket_key).collect(),
+            first_seen: HashMap::new(),
+        }
+    }
+
+    /// Records a fresh snapshot taken at `now`, marking sockets that were not in the last one.
+    fn update(&mut self, sockets: &[SocketEntry], now: Instant) {
+        let current: HashSet<SocketKey> = sockets.iter().map(socket_key).collect();
+        for key in current.difference(&self.seen) {
+            self.first_seen.insert(*key, now);
+        }
+        // Forget closed sockets and expired highlights so the map stays small.
+        self.first_seen.retain(|key, first| {
+            current.contains(key) && now.duration_since(*first) < NEW_SOCKET_HIGHLIGHT
+        });
+        self.seen = current;
+    }
+
+    /// Returns the sockets still within their highlight window at `now`.
+    fn highlighted(&self, now: Instant) -> HashSet<SocketKey> {
+        self.first_seen
+            .iter()
+            .filter(|(_, first)| now.duration_since(**first) < NEW_SOCKET_HIGHLIGHT)
+            .map(|(key, _)| *key)
+            .collect()
+    }
+}
+
+/// How long the hidden-owners hint stays in the header after launch.
+const HIDDEN_OWNER_HINT_DURATION: Duration = Duration::from_secs(5);
+
+/// Returns the hidden-owner count to show in the header, or `None` once the launch hint has
+/// expired, when nothing is hidden, or when running as root (where `sudo` would not help).
+fn hidden_owner_hint(count: usize, since_launch: Duration, as_root: bool) -> Option<usize> {
+    (count > 0 && !as_root && since_launch < HIDDEN_OWNER_HINT_DURATION).then_some(count)
+}
+
 /// Polls keyboard input and refreshes `/proc` socket snapshots on a fixed cadence.
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     interval: Duration,
+    // Starting filters from `--proto`, `--state`, and `--search`.
+    mut view: ViewOptions,
 ) -> io::Result<()> {
     // The first load stays fatal: with no snapshot at all there is nothing useful to show.
     let (mut all_sockets, mut proc_map) = load_snapshot()?;
-    let mut view = ViewOptions::default();
     let mut searching = false;
     let mut paused = false;
     let mut last_tick = Instant::now();
@@ -590,15 +762,20 @@ fn event_loop(
     // Loaded once: local accounts rarely change while socktop is open.
     let user_names = users::load_user_names(Path::new("/etc/passwd"));
     // Table rows visible on screen, reported by each draw; the step size for `PgUp` / `PgDn`.
-    let mut page_rows = 1;
+    let mut table_layout = TableLayout::default();
     // Address column width: only ever grows, so columns don't jump sideways each refresh as
     // connections open and close. Measured over all sockets, so filtering doesn't change it.
     let mut addr_width = address_column_width(&all_sockets);
+    // For the brief hidden-owners hint and the inspector's explanation of `-` rows.
+    let launched = Instant::now();
+    let as_root = users::running_as_root();
+    let mut new_sockets = NewSockets::new(&all_sockets);
 
     let mut visible_sockets =
         refresh_visible_sockets(&all_sockets, &proc_map, &view, &[], &mut table_state);
 
     loop {
+        let highlighted = new_sockets.highlighted(Instant::now());
         terminal.draw(|frame| {
             let selected_socket = table_state
                 .selected()
@@ -619,16 +796,53 @@ fn event_loop(
                 selected_socket,
                 refresh_error: refresh_error.as_deref(),
                 addr_width,
+                // Counted over every socket, not just the filtered rows.
+                hidden_owner_hint: hidden_owner_hint(
+                    count_hidden_owners(&proc_map, all_sockets.iter().map(|s| s.inode)),
+                    launched.elapsed(),
+                    as_root,
+                ),
+                as_root,
+                new_sockets: &highlighted,
             };
-            page_rows = draw_ui(frame, &snap, &mut table_state);
+            table_layout = draw_ui(frame, &snap, &mut table_state);
         })?;
 
         // Poll only for the remaining time until the next scheduled refresh tick.
         let elapsed = last_tick.elapsed();
         let timeout = interval.saturating_sub(elapsed);
 
-        if event::poll(timeout)?
-            && let Event::Key(key) = event::read()?
+        let event = if event::poll(timeout)? {
+            Some(event::read()?)
+        } else {
+            None
+        };
+
+        // The scroll wheel moves the selection; a left click selects the row under the pointer.
+        if let Some(Event::Mouse(mouse)) = event {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    move_selection(&mut table_state, visible_sockets.len(), MOUSE_SCROLL_ROWS);
+                }
+                MouseEventKind::ScrollUp => {
+                    move_selection(&mut table_state, visible_sockets.len(), -MOUSE_SCROLL_ROWS);
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(index) = clicked_row(
+                        table_layout.area,
+                        table_state.offset(),
+                        visible_sockets.len(),
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        table_state.select(Some(index));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(Event::Key(key)) = event
             && key.kind == KeyEventKind::Press
         {
             // Set by any key that changes filters, search, or sort so rows are rebuilt once below.
@@ -694,11 +908,15 @@ fn event_loop(
                         move_selection(
                             &mut table_state,
                             visible_sockets.len(),
-                            -(page_rows as isize),
+                            -(table_layout.page_rows as isize),
                         );
                     }
                     KeyCode::PageDown => {
-                        move_selection(&mut table_state, visible_sockets.len(), page_rows as isize);
+                        move_selection(
+                            &mut table_state,
+                            visible_sockets.len(),
+                            table_layout.page_rows as isize,
+                        );
                     }
                     // Jump by the full row count; `move_selection` clamps to the first or last row.
                     KeyCode::Home | KeyCode::Char('g') => {
@@ -737,6 +955,7 @@ fn event_loop(
                         proc_map = map;
                         refresh_error = None;
                         addr_width = addr_width.max(address_column_width(&all_sockets));
+                        new_sockets.update(&all_sockets, Instant::now());
                         visible_sockets = refresh_visible_sockets(
                             &all_sockets,
                             &proc_map,
@@ -769,11 +988,17 @@ fn main() {
         println!("{USAGE}");
         return;
     }
+    if cfg.version {
+        println!("socktop {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
 
-    let run_res = if cfg.once {
-        print_once()
+    let run_res = if cfg.json {
+        print_json(&cfg.view)
+    } else if cfg.once {
+        print_once(&cfg.view)
     } else {
-        run_tui(cfg.interval_ms)
+        run_tui(cfg.interval_ms, cfg.view)
     };
 
     if let Err(err) = run_res {
@@ -787,7 +1012,6 @@ fn main() {
 mod tests {
     use super::*;
     use crate::proc_map::ProcessInfo;
-    use std::collections::HashMap;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
     // Build a baseline loopback TCP socket fixture for filter, sort, and search tests.
@@ -818,9 +1042,132 @@ mod tests {
             CliConfig {
                 once: true,
                 interval_ms: 500,
-                help: false,
+                ..CliConfig::default()
             }
         );
+    }
+
+    #[test]
+    fn marks_only_sockets_that_appear_after_launch_for_a_few_seconds() {
+        let t0 = Instant::now();
+        let a = sample_socket(1000, TcpState::Listen, 1);
+        let b = sample_socket(2000, TcpState::Established, 2);
+        let c = sample_socket(3000, TcpState::Established, 3);
+
+        // Sockets present at launch are never marked.
+        let mut tracker = NewSockets::new(std::slice::from_ref(&a));
+        assert!(tracker.highlighted(t0).is_empty());
+
+        // `b` opens one second later and is marked.
+        let t1 = t0 + Duration::from_secs(1);
+        tracker.update(&[a.clone(), b.clone()], t1);
+        assert_eq!(tracker.highlighted(t1), HashSet::from([socket_key(&b)]));
+
+        // `c` opens two seconds after that; `b` is still within its window.
+        let t3 = t1 + Duration::from_secs(2);
+        tracker.update(&[a.clone(), b.clone(), c.clone()], t3);
+        assert_eq!(tracker.highlighted(t3).len(), 2);
+
+        // Once `b`'s three seconds are up only `c` remains marked.
+        let t4 = t1 + NEW_SOCKET_HIGHLIGHT;
+        assert_eq!(tracker.highlighted(t4), HashSet::from([socket_key(&c)]));
+
+        // A socket that closes and reopens counts as new again.
+        let t5 = t4 + Duration::from_secs(10);
+        tracker.update(std::slice::from_ref(&b), t5);
+        tracker.update(&[a.clone(), b.clone()], t5 + Duration::from_secs(1));
+        assert_eq!(
+            tracker.highlighted(t5 + Duration::from_secs(1)),
+            HashSet::from([socket_key(&a)])
+        );
+    }
+
+    #[test]
+    fn hidden_owner_hint_is_brief_and_never_for_root() {
+        let early = Duration::from_secs(1);
+        assert_eq!(hidden_owner_hint(12, early, false), Some(12));
+        // Gone after the launch window, when nothing is hidden, and for root.
+        assert_eq!(
+            hidden_owner_hint(12, HIDDEN_OWNER_HINT_DURATION, false),
+            None
+        );
+        assert_eq!(hidden_owner_hint(0, early, false), None);
+        assert_eq!(hidden_owner_hint(12, early, true), None);
+    }
+
+    #[test]
+    fn parses_version_flag() {
+        for flag in ["--version", "-V"] {
+            let cfg = parse_args(vec!["socktop".to_string(), flag.to_string()])
+                .expect("version should parse successfully");
+            assert!(cfg.version);
+        }
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        std::iter::once("socktop")
+            .chain(list.iter().copied())
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn parses_filter_flags_ignoring_case() {
+        let cfg = parse_args(args(&[
+            "--proto", "TCP", "--state", "Listen", "--search", "nginx",
+        ]))
+        .expect("filters should parse");
+        assert_eq!(cfg.view.proto_filter, ProtoFilter::Tcp);
+        assert_eq!(cfg.view.state_filter, SocketFilter::Listen);
+        assert_eq!(cfg.view.search_query, "nginx");
+
+        let cfg = parse_args(args(&["--proto", "udp", "--state", "unconn"])).unwrap();
+        assert_eq!(cfg.view.state_filter, SocketFilter::Unconn);
+        let cfg = parse_args(args(&["--state", "time-wait"])).unwrap();
+        assert_eq!(cfg.view.state_filter, SocketFilter::TimeWait);
+    }
+
+    #[test]
+    fn rejects_bad_or_impossible_filters() {
+        let err = parse_args(args(&["--proto", "sctp"])).unwrap_err();
+        assert!(err.contains("expected all, tcp, or udp"), "{err}");
+        let err = parse_args(args(&["--state", "open"])).unwrap_err();
+        assert!(err.contains("invalid --state value 'open'"), "{err}");
+        assert!(
+            parse_args(args(&["--search"]))
+                .unwrap_err()
+                .contains("requires a value")
+        );
+
+        // These can never match anything, so they are refused with an explanation.
+        let err = parse_args(args(&["--proto", "udp", "--state", "listen"])).unwrap_err();
+        assert_eq!(err, "--state listen never matches --proto udp sockets");
+        assert!(parse_args(args(&["--proto", "tcp", "--state", "unconn"])).is_err());
+    }
+
+    #[test]
+    fn one_shot_output_honours_filters() {
+        let sockets = vec![
+            sample_socket(80, TcpState::Listen, 1),
+            sample_socket(8080, TcpState::Established, 2),
+        ];
+        let map = HashMap::new();
+        let view = ViewOptions {
+            state_filter: SocketFilter::Listen,
+            ..ViewOptions::default()
+        };
+        let visible = filtered_snapshot(&sockets, &map, &view);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].local_addr.port(), 80);
+    }
+
+    #[test]
+    fn parses_json_flag() {
+        let cfg = parse_args(vec!["socktop".to_string(), "--json".to_string()])
+            .expect("--json should parse");
+        assert!(cfg.json);
+        assert!(!cfg.once);
+        assert!(USAGE.contains("--json"));
     }
 
     #[test]

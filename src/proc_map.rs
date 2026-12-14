@@ -43,6 +43,24 @@ pub fn owner_label(map: &InodeMap, inode: u64) -> Option<String> {
     })
 }
 
+/// Returns `true` when the socket's owner exists but could not be read: the socket has an inode
+/// (so some process holds it) yet no process was found for it. That happens for other users'
+/// processes when `socktop` runs without root.
+///
+/// Kernel-held sockets such as `TIME-WAIT` report inode `0` and have no owner at all, so they are
+/// not counted: running with `sudo` would not reveal one.
+pub fn is_owner_hidden(map: &InodeMap, inode: u64) -> bool {
+    inode != 0 && !map.contains_key(&inode)
+}
+
+/// Counts the inodes in `inodes` whose owner is hidden (see [`is_owner_hidden`]).
+pub fn count_hidden_owners(map: &InodeMap, inodes: impl IntoIterator<Item = u64>) -> usize {
+    inodes
+        .into_iter()
+        .filter(|&inode| is_owner_hidden(map, inode))
+        .count()
+}
+
 /// Parses a symlink target like `"socket:[48291]"` and returns the inode number `48291`.
 ///
 /// Returns `None` if the target is not a socket symlink (for example a pipe or regular file)
@@ -210,6 +228,24 @@ mod tests {
         assert_eq!(parse_socket_inode_link("pipe:[1234]"), None);
         assert_eq!(parse_socket_inode_link("socket:[notanumber]"), None);
         assert_eq!(parse_socket_inode_link("socket:[48291"), None);
+    }
+
+    #[test]
+    fn counts_hidden_owners_but_not_kernel_held_sockets() {
+        let mut map: InodeMap = HashMap::new();
+        map.insert(
+            10,
+            vec![ProcessInfo {
+                pid: 1,
+                name: "init".to_string(),
+                cmdline: None,
+            }],
+        );
+        // 10 is mapped, 0 is kernel-held (TIME-WAIT), 20 and 30 have unreadable owners.
+        assert!(!is_owner_hidden(&map, 10));
+        assert!(!is_owner_hidden(&map, 0));
+        assert!(is_owner_hidden(&map, 20));
+        assert_eq!(count_hidden_owners(&map, [10, 0, 20, 30, 0]), 2);
     }
 
     #[test]
