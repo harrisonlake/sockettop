@@ -1,8 +1,9 @@
-//! Maps Linux socket inodes from `/proc/<pid>/fd` back to their owning process ID and name.
+//! Maps Linux socket inodes from `/proc/<pid>/fd` back to the processes that hold them.
 //!
 //! Kernel socket tables such as `/proc/net/tcp` list numeric socket inodes rather than PIDs.
 //! This module scans `/proc` to connect those inodes to running processes so `socktop` can show
-//! which program owns each connection.
+//! which programs own each connection. One socket can have several owners: forking servers such
+//! as `nginx` or `sshd` share their listening socket with every worker.
 
 use std::collections::HashMap;
 use std::fs;
@@ -16,6 +17,30 @@ pub struct ProcessInfo {
     pub pid: u32,
     /// Short command name read from `/proc/<pid>/comm`.
     pub name: String,
+    /// Full command line from `/proc/<pid>/cmdline`, arguments joined by spaces.
+    ///
+    /// `None` for kernel threads and zombies, whose `cmdline` is empty, or when it is unreadable.
+    pub cmdline: Option<String>,
+}
+
+/// Socket inode to every process holding it, sorted by PID so the lowest (usually the parent
+/// that opened the socket before forking) comes first.
+pub type InodeMap = HashMap<u64, Vec<ProcessInfo>>;
+
+/// Returns the owner shown in the table's `PID` column: the lowest PID holding `inode`.
+pub fn primary_owner(map: &InodeMap, inode: u64) -> Option<&ProcessInfo> {
+    map.get(&inode).and_then(|owners| owners.first())
+}
+
+/// Formats the `PROCESS` column: the primary owner's name, plus `(+N)` when `N` other processes
+/// share the socket. Returns `None` for unmapped sockets.
+pub fn owner_label(map: &InodeMap, inode: u64) -> Option<String> {
+    let owners = map.get(&inode)?;
+    let first = owners.first()?;
+    Some(match owners.len() {
+        1 => first.name.clone(),
+        n => format!("{} (+{})", first.name, n - 1),
+    })
 }
 
 /// Parses a symlink target like `"socket:[48291]"` and returns the inode number `48291`.
@@ -47,13 +72,37 @@ fn read_process_name(pid_dir: &Path) -> String {
     }
 }
 
-/// Builds a lookup map from socket inode to [`ProcessInfo`] by walking `proc_root`.
+/// Turns the raw bytes of `/proc/<pid>/cmdline` into a readable command line.
+///
+/// Arguments are NUL-separated (with a trailing NUL); they are joined with single spaces.
+/// Returns `None` when there are no arguments.
+fn parse_cmdline(raw: &[u8]) -> Option<String> {
+    let args: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    if args.is_empty() {
+        None
+    } else {
+        Some(args.join(" "))
+    }
+}
+
+/// Reads `/proc/<pid>/cmdline`, returning `None` if it is empty or unreadable.
+fn read_cmdline(pid_dir: &Path) -> Option<String> {
+    fs::read(pid_dir.join("cmdline"))
+        .ok()
+        .and_then(|raw| parse_cmdline(&raw))
+}
+
+/// Builds a lookup map from socket inode to its owning processes by walking `proc_root`.
 ///
 /// Passing `proc_root` explicitly lets tests point this function at a temporary mock directory
 /// instead of the live `/proc` filesystem. Entries for processes that exit mid-scan or belong
 /// to restricted users are skipped rather than aborting the scan.
-pub fn build_inode_map_from_proc(proc_root: &Path) -> io::Result<HashMap<u64, ProcessInfo>> {
-    let mut map = HashMap::new();
+pub fn build_inode_map_from_proc(proc_root: &Path) -> io::Result<InodeMap> {
+    let mut map: InodeMap = HashMap::new();
 
     for entry in fs::read_dir(proc_root)? {
         // Ignore transient directory entry errors while walking `/proc`.
@@ -80,8 +129,8 @@ pub fn build_inode_map_from_proc(proc_root: &Path) -> io::Result<HashMap<u64, Pr
             continue;
         };
 
-        // Read `comm` lazily only if this process owns at least one socket descriptor.
-        let mut proc_name: Option<String> = None;
+        // Read `comm` and `cmdline` lazily, only once this process turns out to own a socket.
+        let mut info: Option<ProcessInfo> = None;
 
         for fd_entry in fds.flatten() {
             // Skip broken/vanished fd symlinks or non-UTF8 targets.
@@ -95,21 +144,32 @@ pub fn build_inode_map_from_proc(proc_root: &Path) -> io::Result<HashMap<u64, Pr
                 continue;
             };
 
-            // Cache `comm` across multiple open sockets belonging to the same PID.
-            let name = proc_name
-                .get_or_insert_with(|| read_process_name(&pid_path))
+            let info = info
+                .get_or_insert_with(|| ProcessInfo {
+                    pid,
+                    name: read_process_name(&pid_path),
+                    cmdline: read_cmdline(&pid_path),
+                })
                 .clone();
 
-            // Keep the first resolved owner when multiple descriptors reference the same inode.
-            map.entry(inode).or_insert(ProcessInfo { pid, name });
+            // One process can hold several descriptors to the same socket (after `dup`); list it once.
+            let owners = map.entry(inode).or_default();
+            if !owners.iter().any(|owner| owner.pid == pid) {
+                owners.push(info);
+            }
         }
+    }
+
+    // `/proc` is not listed in PID order, so sort owners to make the primary one deterministic.
+    for owners in map.values_mut() {
+        owners.sort_by_key(|owner| owner.pid);
     }
 
     Ok(map)
 }
 
-/// Scans the live `/proc` filesystem and returns a map of socket inodes to [`ProcessInfo`].
-pub fn build_inode_map() -> io::Result<HashMap<u64, ProcessInfo>> {
+/// Scans the live `/proc` filesystem and returns a map of socket inodes to their owners.
+pub fn build_inode_map() -> io::Result<InodeMap> {
     // Delegate to `build_inode_map_from_proc` so live scans and mock tests share one path.
     build_inode_map_from_proc(Path::new("/proc"))
 }
@@ -132,6 +192,18 @@ mod tests {
         dir
     }
 
+    // Create a mock `/proc/<pid>` with `comm`, `cmdline`, and the given fd symlink targets.
+    fn mock_process(root: &Path, pid: u32, comm: &str, cmdline: &[u8], fds: &[&str]) {
+        let pid_dir = root.join(pid.to_string());
+        let fd_dir = pid_dir.join("fd");
+        fs::create_dir_all(&fd_dir).expect("failed to create mock fd dir");
+        fs::write(pid_dir.join("comm"), format!("{comm}\n")).expect("failed to write mock comm");
+        fs::write(pid_dir.join("cmdline"), cmdline).expect("failed to write mock cmdline");
+        for (fd, target) in fds.iter().enumerate() {
+            symlink(target, fd_dir.join((fd + 3).to_string())).expect("failed to create symlink");
+        }
+    }
+
     #[test]
     fn parses_socket_symlink_format() {
         assert_eq!(parse_socket_inode_link("socket:[48291]"), Some(48291));
@@ -141,34 +213,69 @@ mod tests {
     }
 
     #[test]
-    fn maps_socket_inodes_to_pid_and_comm() {
-        let root = unique_temp_dir("proc_map");
-        let pid_dir = root.join("4242");
-        let fd_dir = pid_dir.join("fd");
-        fs::create_dir_all(&fd_dir).expect("failed to create mock fd dir");
-        fs::write(pid_dir.join("comm"), "sshd\n").expect("failed to write mock comm");
+    fn parses_nul_separated_cmdline() {
+        assert_eq!(
+            parse_cmdline(b"/usr/bin/python3\0-m\0http.server\0"),
+            Some("/usr/bin/python3 -m http.server".to_string())
+        );
+        // Kernel threads and zombies have an empty `cmdline`.
+        assert_eq!(parse_cmdline(b""), None);
+    }
 
-        // Create one socket symlink and one non-socket pipe symlink to verify filtering.
-        symlink("socket:[99101]", fd_dir.join("3")).expect("failed to create socket symlink");
-        symlink("pipe:[777]", fd_dir.join("4")).expect("failed to create pipe symlink");
+    #[test]
+    fn maps_socket_inodes_to_pid_comm_and_cmdline() {
+        let root = unique_temp_dir("proc_map");
+        // One socket symlink and one non-socket pipe symlink to verify filtering.
+        mock_process(
+            &root,
+            4242,
+            "sshd",
+            b"sshd: /usr/bin/sshd -D\0",
+            &["socket:[99101]", "pipe:[777]"],
+        );
 
         // Add a non-numeric directory to verify non-PID `/proc` entries are ignored.
-        let non_proc = root.join("net");
-        fs::create_dir_all(&non_proc).expect("failed to create non-numeric dir");
+        fs::create_dir_all(root.join("net")).expect("failed to create non-numeric dir");
 
         let map = build_inode_map_from_proc(&root).expect("failed to build inode map");
 
         assert_eq!(
             map.get(&99101),
-            Some(&ProcessInfo {
+            Some(&vec![ProcessInfo {
                 pid: 4242,
-                name: "sshd".to_string()
-            })
+                name: "sshd".to_string(),
+                cmdline: Some("sshd: /usr/bin/sshd -D".to_string()),
+            }])
         );
         assert_eq!(map.get(&777), None);
         assert_eq!(map.len(), 1);
 
         // Best-effort cleanup of temporary test fixtures.
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lists_every_process_sharing_a_socket_once_lowest_pid_first() {
+        let root = unique_temp_dir("proc_map_shared");
+        // A forking server: workers inherit the parent's listening socket. Worker 300 also holds
+        // a duplicate descriptor to it, which must not list the worker twice.
+        mock_process(
+            &root,
+            300,
+            "nginx",
+            b"nginx: worker\0",
+            &["socket:[5000]", "socket:[5000]"],
+        );
+        mock_process(&root, 100, "nginx", b"nginx: master\0", &["socket:[5000]"]);
+        mock_process(&root, 200, "nginx", b"nginx: worker\0", &["socket:[5000]"]);
+
+        let map = build_inode_map_from_proc(&root).expect("failed to build inode map");
+        let pids: Vec<u32> = map[&5000].iter().map(|owner| owner.pid).collect();
+        assert_eq!(pids, vec![100, 200, 300]);
+        assert_eq!(primary_owner(&map, 5000).map(|owner| owner.pid), Some(100));
+        assert_eq!(owner_label(&map, 5000).as_deref(), Some("nginx (+2)"));
+        assert_eq!(owner_label(&map, 1), None);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

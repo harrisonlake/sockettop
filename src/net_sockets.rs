@@ -111,6 +111,22 @@ pub struct SocketEntry {
     pub uid: u32,
     /// Socket inode number used to join against `/proc/<pid>/fd`.
     pub inode: u64,
+    /// Bytes queued for sending (TCP: not yet acknowledged by the peer).
+    pub tx_queue: u32,
+    /// Bytes received but not yet read by the owning process.
+    pub rx_queue: u32,
+}
+
+/// Decodes the `tx_queue:rx_queue` column (two 8-digit hex values) into byte counts.
+fn parse_queues(token: &str) -> Result<(u32, u32), String> {
+    let (tx_hex, rx_hex) = token
+        .split_once(':')
+        .ok_or_else(|| format!("missing ':' in queue column '{token}'"))?;
+    let tx = u32::from_str_radix(tx_hex, 16)
+        .map_err(|e| format!("invalid tx_queue hex '{tx_hex}': {e}"))?;
+    let rx = u32::from_str_radix(rx_hex, 16)
+        .map_err(|e| format!("invalid rx_queue hex '{rx_hex}': {e}"))?;
+    Ok((tx, rx))
 }
 
 /// Decodes an 8-character hex IPv4 endpoint (`XXXXXXXX:PPPP`) into a [`SocketAddr`].
@@ -190,6 +206,7 @@ fn parse_socket_line(
     let local_addr = endpoint_parser(cols[1])?;
     let remote_addr = endpoint_parser(cols[2])?;
     let state = TcpState::from_hex_byte(cols[3])?;
+    let (tx_queue, rx_queue) = parse_queues(cols[4])?;
     let uid = cols[7]
         .parse::<u32>()
         .map_err(|e| format!("invalid uid '{}': {e}", cols[7]))?;
@@ -204,6 +221,8 @@ fn parse_socket_line(
         state,
         uid,
         inode,
+        tx_queue,
+        rx_queue,
     })
 }
 
@@ -316,6 +335,14 @@ mod tests {
         assert_eq!(entries[0].proto, "tcp");
         assert_eq!(entries[0].state, TcpState::Listen);
         assert_eq!(entries[0].inode, 42100);
+        assert_eq!((entries[0].tx_queue, entries[0].rx_queue), (0, 0));
+    }
+
+    #[test]
+    fn decodes_tx_and_rx_queue_sizes() {
+        assert_eq!(parse_queues("00000010:000001F4"), Ok((16, 500)));
+        assert!(parse_queues("00000010").is_err());
+        assert!(parse_queues("zz:00").is_err());
     }
 
     #[test]

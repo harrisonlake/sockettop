@@ -12,14 +12,17 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
 use crate::net_sockets::{SocketEntry, TcpState, display_state_for_proto, format_socket_addr};
-use crate::proc_map::ProcessInfo;
+use crate::proc_map::{InodeMap, owner_label, primary_owner};
+use crate::users::format_user;
 
 /// Read-only view data passed into [`draw_ui`] on each frame.
 pub struct UiSnapshot<'a> {
     /// Socket entries to display (already filtered if an active filter is set).
     pub sockets: &'a [SocketEntry],
-    /// Lookup map from socket inode to owning PID and command name.
-    pub proc_map: &'a HashMap<u64, ProcessInfo>,
+    /// Lookup map from socket inode to every process holding it.
+    pub proc_map: &'a InodeMap,
+    /// UID-to-user-name map from `/etc/passwd`, used by the inspector.
+    pub user_names: &'a HashMap<u32, String>,
     /// Refresh cadence in milliseconds, shown in the header bar.
     pub interval_ms: u64,
     /// When `true`, new `/proc` snapshots are paused while the UI remains interactive.
@@ -63,7 +66,10 @@ fn state_style(proto: &str, state: &TcpState) -> Style {
 }
 
 /// Renders the header summary, scrollable socket table, optional inspector, and keybind footer.
-pub fn draw_ui(frame: &mut Frame, snap: &UiSnapshot<'_>, table_state: &mut TableState) {
+///
+/// Returns how many table rows fit on screen, which the event loop uses as the page size for
+/// `PgUp` / `PgDn`.
+pub fn draw_ui(frame: &mut Frame, snap: &UiSnapshot<'_>, table_state: &mut TableState) -> usize {
     // Wrap the key hints first: on narrow terminals the footer grows instead of cutting them off.
     let hints = if snap.searching {
         SEARCH_HINTS
@@ -85,66 +91,146 @@ pub fn draw_ui(frame: &mut Frame, snap: &UiSnapshot<'_>, table_state: &mut Table
 
     render_header(frame, outer[0], snap);
 
-    if snap.show_inspector {
-        // Split body vertically when the `[i]` inspector pane is active.
+    let table_area = if snap.show_inspector {
+        // Size the inspector to its content (plus borders), but never more than half the body.
+        let lines = inspector_lines(snap);
+        let max_height = outer[1].height / 2;
+        let inspector_height = (lines.len() as u16 + 2).min(max_height);
         let body = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .constraints([Constraint::Min(0), Constraint::Length(inspector_height)])
             .split(outer[1]);
 
-        render_socket_table(frame, body[0], snap, table_state);
-        render_inspector(frame, body[1], snap);
+        render_inspector(frame, body[1], lines);
+        body[0]
     } else {
-        render_socket_table(frame, outer[1], snap, table_state);
-    }
+        outer[1]
+    };
+    render_socket_table(frame, table_area, snap, table_state);
 
     render_footer(frame, outer[2], footer_lines);
+
+    // Two border rows and the column header row are not socket rows.
+    usize::from(table_area.height.saturating_sub(3)).max(1)
 }
 
-/// Renders detailed metadata for the currently selected socket in the `[i]` inspector pane.
-fn render_inspector(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
-    let lines = match snap.selected_socket {
-        Some(sock) => {
-            // Fall back cleanly when an inode is unmapped or belongs to a restricted process.
-            let proc_text = match snap.proc_map.get(&sock.inode) {
-                Some(info) => format!("{} (PID {})", info.name, info.pid),
-                None => "unmapped / permission denied".to_string(),
-            };
+/// Maximum number of additional owners listed in the inspector before collapsing to a count.
+const MAX_LISTED_OWNERS: usize = 4;
 
-            // Show both exact raw endpoints and normalized display addresses (such as IPv4-mapped IPv6).
-            let local_norm = format_socket_addr(sock.local_addr);
-            let remote_norm = format_socket_addr(sock.remote_addr);
+/// Formats a byte count from the kernel socket queues.
+fn format_bytes(bytes: u32) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KiB", f64::from(bytes) / 1024.0),
+        _ => format!("{:.1} MiB", f64::from(bytes) / 1_048_576.0),
+    }
+}
 
-            vec![
-                Line::from(vec![
-                    Span::styled("Proto / State: ", Style::default().fg(Color::Yellow)),
-                    Span::raw(format!(
-                        "{}  |  {}",
-                        sock.proto,
-                        display_state_for_proto(sock.proto, sock.state)
-                    )),
-                    Span::styled("    UID: ", Style::default().fg(Color::Yellow)),
-                    Span::raw(sock.uid.to_string()),
-                    Span::styled("    Inode: ", Style::default().fg(Color::Yellow)),
-                    Span::raw(sock.inode.to_string()),
-                ]),
-                Line::from(vec![
-                    Span::styled("Local (exact): ", Style::default().fg(Color::Yellow)),
-                    Span::raw(format!("{}  (display: {})", sock.local_addr, local_norm)),
-                ]),
-                Line::from(vec![
-                    Span::styled("Remote (exact): ", Style::default().fg(Color::Yellow)),
-                    Span::raw(format!("{}  (display: {})", sock.remote_addr, remote_norm)),
-                ]),
-                Line::from(vec![
-                    Span::styled("Process: ", Style::default().fg(Color::Yellow)),
-                    Span::raw(proc_text),
-                ]),
-            ]
-        }
-        None => vec![Line::from("No socket selected.")],
+/// Builds the inspector pane's lines for the selected socket.
+fn inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
+    let label = |text: &'a str| Span::styled(text, Style::default().fg(Color::Yellow));
+
+    let Some(sock) = snap.selected_socket else {
+        return vec![Line::from("No socket selected.")];
     };
 
+    // Show the normalized display address, and the exact kernel form only when it differs
+    // (for example IPv4-mapped IPv6 such as `[::ffff:10.0.0.1]:443`).
+    let endpoint = |addr| {
+        let display = format_socket_addr(addr);
+        let exact = addr.to_string();
+        if display == exact {
+            display
+        } else {
+            format!("{display}  (exact: {exact})")
+        }
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            label("Proto / State: "),
+            Span::raw(format!(
+                "{}  |  {}",
+                sock.proto,
+                display_state_for_proto(sock.proto, sock.state)
+            )),
+            label("    User: "),
+            Span::raw(format_user(snap.user_names, sock.uid)),
+            label("    Inode: "),
+            Span::raw(sock.inode.to_string()),
+        ]),
+        Line::from(vec![
+            label("Local:   "),
+            Span::raw(endpoint(sock.local_addr)),
+        ]),
+        Line::from(vec![
+            label("Remote:  "),
+            Span::raw(endpoint(sock.remote_addr)),
+        ]),
+        Line::from(vec![
+            label("Queues:  "),
+            Span::raw(format!(
+                "send {}  |  receive {}",
+                format_bytes(sock.tx_queue),
+                format_bytes(sock.rx_queue)
+            )),
+        ]),
+    ];
+
+    let owners = snap
+        .proc_map
+        .get(&sock.inode)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let Some((first, others)) = owners.split_first() else {
+        // Kernel-held sockets (such as TIME-WAIT) have no owner; other users' processes are hidden
+        // without root.
+        lines.push(Line::from(vec![
+            label("Process: "),
+            Span::raw("unmapped (kernel-held, or owned by another user)"),
+        ]));
+        return lines;
+    };
+
+    lines.push(Line::from(vec![
+        label("Process: "),
+        Span::raw(format!("{} (PID {})", first.name, first.pid)),
+    ]));
+    lines.push(Line::from(vec![
+        label("Command: "),
+        Span::raw(first.cmdline.clone().unwrap_or_else(|| "-".to_string())),
+    ]));
+
+    if !others.is_empty() {
+        let noun = if others.len() == 1 {
+            "process"
+        } else {
+            "processes"
+        };
+        lines.push(Line::from(vec![
+            label("Shared:  "),
+            Span::raw(format!("with {} other {noun}", others.len())),
+        ]));
+        for owner in others.iter().take(MAX_LISTED_OWNERS) {
+            let cmd = owner.cmdline.as_deref().unwrap_or("-");
+            lines.push(Line::from(format!(
+                "         {} (PID {})  {cmd}",
+                owner.name, owner.pid
+            )));
+        }
+        if others.len() > MAX_LISTED_OWNERS {
+            lines.push(Line::from(format!(
+                "         … and {} more",
+                others.len() - MAX_LISTED_OWNERS
+            )));
+        }
+    }
+
+    lines
+}
+
+/// Renders the `[i]` inspector pane from lines built by [`inspector_lines`].
+fn render_inspector(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
     let inspector = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
@@ -226,10 +312,9 @@ fn render_socket_table(
 
     let rows = snap.sockets.iter().map(|sock| {
         // Sockets held by the kernel (such as TIME-WAIT) or restricted PIDs may have no match.
-        let (pid_str, proc_name) = match snap.proc_map.get(&sock.inode) {
-            Some(info) => (info.pid.to_string(), info.name.as_str()),
-            None => ("-".to_string(), "-"),
-        };
+        let pid_str =
+            primary_owner(snap.proc_map, sock.inode).map_or("-".to_string(), |p| p.pid.to_string());
+        let proc_name = owner_label(snap.proc_map, sock.inode).unwrap_or_else(|| "-".to_string());
 
         Row::new(vec![
             Cell::from(sock.proto),
@@ -268,6 +353,7 @@ fn render_socket_table(
 /// `j`); `Ctrl+C` also quits but is left out to save space.
 const NORMAL_HINTS: &[&str] = &[
     "[↑k ↓j] move",
+    "[PgUp/PgDn g/G] page",
     "[/] search",
     "[f] filter",
     "[p] proto",
@@ -320,6 +406,7 @@ fn render_footer(frame: &mut Frame, area: Rect, lines: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proc_map::ProcessInfo;
     use ratatui::style::{Color, Style};
 
     #[test]
@@ -369,20 +456,33 @@ mod tests {
             state: TcpState::Established,
             uid: 1000,
             inode: 98765,
+            tx_queue: 2048,
+            rx_queue: 12,
         };
 
+        // Two processes share the socket, as after a fork.
         let mut proc_map = HashMap::new();
         proc_map.insert(
             98765,
-            ProcessInfo {
-                pid: 4321,
-                name: "sshd".to_string(),
-            },
+            vec![
+                ProcessInfo {
+                    pid: 4321,
+                    name: "sshd".to_string(),
+                    cmdline: Some("sshd: /usr/bin/sshd -D".to_string()),
+                },
+                ProcessInfo {
+                    pid: 4400,
+                    name: "sshd".to_string(),
+                    cmdline: Some("sshd: alice@pts/0".to_string()),
+                },
+            ],
         );
+        let user_names = HashMap::from([(1000, "alice".to_string())]);
 
         let snap = UiSnapshot {
             sockets: std::slice::from_ref(&sock),
             proc_map: &proc_map,
+            user_names: &user_names,
             interval_ms: 1000,
             paused: false,
             filter_label: "All",
@@ -396,12 +496,12 @@ mod tests {
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
-        let backend = TestBackend::new(120, 10);
+        let backend = TestBackend::new(120, 12);
         let mut terminal = Terminal::new(backend).unwrap();
 
         terminal
             .draw(|frame| {
-                render_inspector(frame, frame.area(), &snap);
+                render_inspector(frame, frame.area(), inspector_lines(&snap));
             })
             .unwrap();
 
@@ -415,12 +515,24 @@ mod tests {
             rendered.push('\n');
         }
 
-        assert!(rendered.contains("1000"));
+        assert!(rendered.contains("alice (1000)"));
         assert!(rendered.contains("98765"));
-        assert!(rendered.contains("[::ffff:192.168.1.42]:8443"));
+        // Display form first, exact kernel form alongside because they differ.
+        assert!(rendered.contains("192.168.1.42:8443  (exact: [::ffff:192.168.1.42]:8443)"));
         assert!(rendered.contains("[::ffff:10.0.0.15]:51514"));
-        assert!(rendered.contains("sshd"));
-        assert!(rendered.contains("4321"));
+        assert!(rendered.contains("send 2.0 KiB  |  receive 12 B"));
+        assert!(rendered.contains("sshd (PID 4321)"));
+        assert!(rendered.contains("sshd: /usr/bin/sshd -D"));
+        assert!(rendered.contains("with 1 other process"));
+        assert!(rendered.contains("sshd (PID 4400)  sshd: alice@pts/0"));
+    }
+
+    #[test]
+    fn formats_queue_sizes() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(3 * 1_048_576), "3.0 MiB");
     }
 
     #[test]
@@ -428,9 +540,11 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
 
         let proc_map = HashMap::new();
+        let user_names = HashMap::new();
         let snap = UiSnapshot {
             sockets: &[],
             proc_map: &proc_map,
+            user_names: &user_names,
             interval_ms: 1000,
             paused: false,
             filter_label: "ALL",

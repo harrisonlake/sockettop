@@ -7,8 +7,8 @@
 mod net_sockets;
 mod proc_map;
 mod ui;
+mod users;
 
-use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -27,7 +27,7 @@ use net_sockets::{
     SocketEntry, TcpState, display_state_for_proto, format_socket_addr, parse_proc_net_tcp,
     parse_proc_net_tcp6, parse_proc_net_udp, parse_proc_net_udp6,
 };
-use proc_map::{ProcessInfo, build_inode_map};
+use proc_map::{InodeMap, build_inode_map, owner_label, primary_owner};
 use ui::{UiSnapshot, draw_ui};
 
 /// Command-line configuration controlling output mode and refresh cadence.
@@ -219,7 +219,7 @@ impl SortMode {
 }
 
 /// Sorts socket entries in place according to `mode`, breaking ties deterministically by `inode`.
-fn sort_sockets(sockets: &mut [SocketEntry], proc_map: &HashMap<u64, ProcessInfo>, mode: SortMode) {
+fn sort_sockets(sockets: &mut [SocketEntry], proc_map: &InodeMap, mode: SortMode) {
     match mode {
         SortMode::None => {}
         SortMode::LocalPort => {
@@ -241,8 +241,8 @@ fn sort_sockets(sockets: &mut [SocketEntry], proc_map: &HashMap<u64, ProcessInfo
         SortMode::Pid => {
             sockets.sort_by(|a, b| {
                 // Map missing PIDs to `u32::MAX` so unowned/TIME-WAIT rows sit at the bottom.
-                let pid_a = proc_map.get(&a.inode).map_or(u32::MAX, |p| p.pid);
-                let pid_b = proc_map.get(&b.inode).map_or(u32::MAX, |p| p.pid);
+                let pid_a = primary_owner(proc_map, a.inode).map_or(u32::MAX, |p| p.pid);
+                let pid_b = primary_owner(proc_map, b.inode).map_or(u32::MAX, |p| p.pid);
                 pid_a.cmp(&pid_b).then_with(|| a.inode.cmp(&b.inode))
             });
         }
@@ -329,7 +329,7 @@ where
 }
 
 /// Formats active sockets and matched process names into a plain-text table for `--once`.
-fn format_socket_table(sockets: &[SocketEntry], proc_map: &HashMap<u64, ProcessInfo>) -> String {
+fn format_socket_table(sockets: &[SocketEntry], proc_map: &InodeMap) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "{:<6} {:<12} {:<22} {:<22} {:<8} {}\n",
@@ -339,10 +339,9 @@ fn format_socket_table(sockets: &[SocketEntry], proc_map: &HashMap<u64, ProcessI
 
     for sock in sockets {
         // Kernel-held sockets (such as TIME-WAIT) or restricted PIDs may lack a mapping.
-        let (pid_str, proc_name) = match proc_map.get(&sock.inode) {
-            Some(info) => (info.pid.to_string(), info.name.as_str()),
-            None => ("-".to_string(), "-"),
-        };
+        let pid_str =
+            primary_owner(proc_map, sock.inode).map_or("-".to_string(), |p| p.pid.to_string());
+        let proc_name = owner_label(proc_map, sock.inode).unwrap_or_else(|| "-".to_string());
 
         out.push_str(&format!(
             "{:<6} {:<12} {:<22} {:<22} {:<8} {}\n",
@@ -438,14 +437,18 @@ fn move_selection(table_state: &mut TableState, len: usize, delta: isize) {
 }
 
 /// Returns `true` when `entry` matches `query` (case-insensitive) across process, address, port, proto, or state.
-fn matches_search(entry: &SocketEntry, proc_map: &HashMap<u64, ProcessInfo>, query: &str) -> bool {
+fn matches_search(entry: &SocketEntry, proc_map: &InodeMap, query: &str) -> bool {
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return true;
     }
 
-    let proc_match = proc_map.get(&entry.inode).is_some_and(|info| {
-        info.name.to_ascii_lowercase().contains(&needle) || info.pid.to_string().contains(&needle)
+    // Match any process sharing the socket, not just the one shown in the table.
+    let proc_match = proc_map.get(&entry.inode).is_some_and(|owners| {
+        owners.iter().any(|info| {
+            info.name.to_ascii_lowercase().contains(&needle)
+                || info.pid.to_string().contains(&needle)
+        })
     });
 
     let local_ip = entry.local_addr.ip().to_string().to_ascii_lowercase();
@@ -467,7 +470,7 @@ fn matches_search(entry: &SocketEntry, proc_map: &HashMap<u64, ProcessInfo>, que
 /// Returns a cloned list of sockets matching `state_filter`, `proto_filter`, and `search_query`.
 fn apply_filters(
     sockets: &[SocketEntry],
-    proc_map: &HashMap<u64, ProcessInfo>,
+    proc_map: &InodeMap,
     state_filter: SocketFilter,
     proto_filter: ProtoFilter,
     search_query: &str,
@@ -531,7 +534,7 @@ fn socket_key(entry: &SocketEntry) -> SocketKey {
 /// is kept and clamped into bounds.
 fn refresh_visible_sockets(
     all_sockets: &[SocketEntry],
-    proc_map: &HashMap<u64, ProcessInfo>,
+    proc_map: &InodeMap,
     view: &ViewOptions,
     previous: &[SocketEntry],
     table_state: &mut TableState,
@@ -562,7 +565,7 @@ fn refresh_visible_sockets(
 }
 
 /// Reads all socket tables and the inode-to-process map in one go.
-fn load_snapshot() -> io::Result<(Vec<SocketEntry>, HashMap<u64, ProcessInfo>)> {
+fn load_snapshot() -> io::Result<(Vec<SocketEntry>, InodeMap)> {
     Ok((load_all_sockets()?, build_inode_map()?))
 }
 
@@ -581,6 +584,10 @@ fn event_loop(
     let mut show_inspector = false;
     // Message from the most recent failed refresh; cleared by the next successful one.
     let mut refresh_error: Option<String> = None;
+    // Loaded once: local accounts rarely change while socktop is open.
+    let user_names = users::load_user_names(Path::new("/etc/passwd"));
+    // Table rows visible on screen, reported by each draw; the step size for `PgUp` / `PgDn`.
+    let mut page_rows = 1;
 
     let mut visible_sockets =
         refresh_visible_sockets(&all_sockets, &proc_map, &view, &[], &mut table_state);
@@ -594,6 +601,7 @@ fn event_loop(
             let snap = UiSnapshot {
                 sockets: &visible_sockets,
                 proc_map: &proc_map,
+                user_names: &user_names,
                 interval_ms: interval.as_millis() as u64,
                 paused,
                 filter_label: view.state_filter.label(),
@@ -605,7 +613,7 @@ fn event_loop(
                 selected_socket,
                 refresh_error: refresh_error.as_deref(),
             };
-            draw_ui(frame, &snap, &mut table_state);
+            page_rows = draw_ui(frame, &snap, &mut table_state);
         })?;
 
         // Poll only for the remaining time until the next scheduled refresh tick.
@@ -674,6 +682,25 @@ fn event_loop(
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         move_selection(&mut table_state, visible_sockets.len(), 1);
+                    }
+                    KeyCode::PageUp => {
+                        move_selection(
+                            &mut table_state,
+                            visible_sockets.len(),
+                            -(page_rows as isize),
+                        );
+                    }
+                    KeyCode::PageDown => {
+                        move_selection(&mut table_state, visible_sockets.len(), page_rows as isize);
+                    }
+                    // Jump by the full row count; `move_selection` clamps to the first or last row.
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        let len = visible_sockets.len();
+                        move_selection(&mut table_state, len, -(len as isize));
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        let len = visible_sockets.len();
+                        move_selection(&mut table_state, len, len as isize);
                     }
                     KeyCode::Char('i') => {
                         show_inspector = !show_inspector;
@@ -751,6 +778,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proc_map::ProcessInfo;
+    use std::collections::HashMap;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
     // Build a baseline loopback TCP socket fixture for filter, sort, and search tests.
@@ -762,6 +791,8 @@ mod tests {
             state,
             uid: 1000,
             inode,
+            tx_queue: 0,
+            rx_queue: 0,
         }
     }
 
@@ -885,10 +916,11 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(
             555,
-            ProcessInfo {
+            vec![ProcessInfo {
                 pid: 1200,
                 name: "python3".to_string(),
-            },
+                cmdline: None,
+            }],
         );
 
         let table = format_socket_table(&sockets, &map);
@@ -1092,6 +1124,8 @@ mod tests {
                 state: TcpState::Established,
                 uid: 1000,
                 inode: 20,
+                tx_queue: 0,
+                rx_queue: 0,
             },
             SocketEntry {
                 proto: "tcp",
@@ -1100,6 +1134,8 @@ mod tests {
                 state: TcpState::Listen,
                 uid: 1000,
                 inode: 10,
+                tx_queue: 0,
+                rx_queue: 0,
             },
         ];
 
@@ -1107,10 +1143,11 @@ mod tests {
         let mut proc_map = HashMap::new();
         proc_map.insert(
             20,
-            ProcessInfo {
+            vec![ProcessInfo {
                 pid: 100,
                 name: "app".to_string(),
-            },
+                cmdline: None,
+            }],
         );
 
         sort_sockets(&mut sockets, &proc_map, SortMode::LocalPort);
@@ -1161,10 +1198,11 @@ mod tests {
         let mut proc_map = HashMap::new();
         proc_map.insert(
             200,
-            ProcessInfo {
+            vec![ProcessInfo {
                 pid: 4242,
                 name: "NginxWorker".to_string(),
-            },
+                cmdline: None,
+            }],
         );
 
         assert!(matches_search(&sock_80, &proc_map, ""));

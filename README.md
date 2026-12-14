@@ -8,17 +8,19 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 
 * **Protocol & State Coverage:** Monitors `tcp`, `tcp6`, `udp`, and `udp6` sockets, decoding little-endian hex addresses/ports and formatting unconnected UDP sockets as `UNCONN`.
 * **Live Filtering, Search & Sorting:** Cycle state filters (`f`), filter by protocol (`p`), search interactively (`/`) across process names, PIDs, IP addresses, exact ports, protocol, and state, and sort (`s`) by local port, remote port, or PID.
-* **Socket Inspector (`[i]`):** Toggle a detail pane for the selected row showing protocol, state, `UID`, `inode`, raw and normalized local/remote endpoints (unwrapping IPv4-mapped IPv6 `::ffff:x.x.x.x` addresses), and mapped process metadata.
+* **Socket Inspector (`[i]`):** Toggle a detail pane for the selected row showing protocol, state, owning user (name from `/etc/passwd` and `UID`), `inode`, local/remote endpoints (with the exact kernel form when it differs, such as IPv4-mapped IPv6 `::ffff:x.x.x.x`), send/receive queue sizes, and the owning process with its full command line.
+* **Shared Sockets:** When several processes hold the same socket (for example a forking server such as `nginx` or `sshd`), the table shows the lowest PID with a `(+N)` count, the inspector lists the others, and search matches any of them.
 * **Pause & Snapshot Modes:** Pause live polling (`Space`) to inspect a static view, set custom refresh intervals (`--interval-ms <ms>`), or print a single plain-text table and exit (`--once`).
 * **Testability:** Pure UI snapshot rendering (`UiSnapshot`) and `ratatui::backend::TestBackend` tests verify layouts and inspector output without requiring a live terminal.
 
 ## Architecture
 
-`socktop` is organized into four focused modules:
+`socktop` is organized into five focused modules:
 
 * **`src/main.rs`:** Parses CLI flags (`--once`, `--interval-ms`, `--help`), manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
 * **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
-* **`src/proc_map.rs`:** Walks `/proc/<pid>/fd` to parse `socket:[<inode>]` symlinks and reads `/proc/<pid>/comm`, building an inode-to-`ProcessInfo` (`pid`, `name`) lookup map while tolerating exiting or restricted processes.
+* **`src/proc_map.rs`:** Walks `/proc/<pid>/fd` to parse `socket:[<inode>]` symlinks and reads `/proc/<pid>/comm` and `/proc/<pid>/cmdline`, building an inode-to-owners lookup map (every `ProcessInfo` holding the socket, lowest PID first) while tolerating exiting or restricted processes.
+* **`src/users.rs`:** Parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
 * **`src/ui.rs`:** Renders the status header, scrollable socket table, optional `[i]` socket inspector pane, and context-sensitive footer using `ratatui`.
 
 ## Installation & Usage
@@ -52,6 +54,8 @@ cargo fmt && cargo clippy && cargo test
 | Key | Mode | Action |
 | --- | --- | --- |
 | `↑` or `k` / `↓` or `j` | Normal | Move row selection up / down |
+| `PgUp` / `PgDn` | Normal | Move selection up / down by one screen of rows |
+| `g` or `Home` / `G` or `End` | Normal | Jump to the first / last row |
 | `/` | Normal | Enter live search mode |
 | `f` | Normal | Cycle socket state filter (adapted to active protocol filter) |
 | `p` | Normal | Cycle protocol filter (`ALL` -> `TCP` -> `UDP`) |
