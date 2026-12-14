@@ -7,6 +7,7 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 ## Features
 
 * **Protocol & State Coverage:** Monitors `tcp`, `tcp6`, `udp`, and `udp6` sockets, decoding little-endian hex addresses/ports and formatting unconnected UDP sockets as `UNCONN`.
+* **Fits Long IPv6 Addresses:** The `LOCAL` and `REMOTE` columns widen to fit the longest address (up to 47 characters, a full IPv6 address with port). In the TUI they only grow during a session, so the table does not jump sideways as connections come and go, and they never squeeze out the `PROCESS` column on narrower terminals.
 * **Live Filtering, Search & Sorting:** Cycle state filters (`f`), filter by protocol (`p`), search interactively (`/`) across process names, PIDs, IP addresses, exact ports, protocol, and state, and sort (`s`) by local port, remote port, or PID.
 * **Socket Inspector (`[i]`):** Toggle a detail pane for the selected row showing protocol, state, owning user (name from `/etc/passwd` and `UID`), `inode`, local/remote endpoints (with the exact kernel form when it differs, such as IPv4-mapped IPv6 `::ffff:x.x.x.x`), send/receive queue sizes, and the owning process with its full command line.
 * **Shared Sockets:** When several processes hold the same socket (for example a forking server such as `nginx` or `sshd`), the table shows the lowest PID with a `(+N)` count, the inspector lists the others, and search matches any of them.

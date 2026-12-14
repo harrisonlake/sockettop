@@ -11,7 +11,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
-use crate::net_sockets::{SocketEntry, TcpState, display_state_for_proto, format_socket_addr};
+use crate::net_sockets::{
+    MIN_ADDR_WIDTH, SocketEntry, TcpState, display_state_for_proto, format_socket_addr,
+};
 use crate::proc_map::{InodeMap, owner_label, primary_owner};
 use crate::users::format_user;
 
@@ -43,6 +45,8 @@ pub struct UiSnapshot<'a> {
     pub selected_socket: Option<&'a SocketEntry>,
     /// Error from the most recent failed refresh; the table then shows the last good snapshot.
     pub refresh_error: Option<&'a str>,
+    /// Width wanted for the LOCAL and REMOTE columns; [`fit_address_width`] caps it to the terminal.
+    pub addr_width: usize,
 }
 
 /// Returns cell styling for a socket state, distinguishing UDP `UNCONN` from TCP states.
@@ -292,6 +296,28 @@ fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
     frame.render_widget(header, area);
 }
 
+/// Fixed widths of the table's other columns.
+const PROTO_WIDTH: u16 = 7;
+const STATE_WIDTH: u16 = 13;
+const PID_WIDTH: u16 = 9;
+const PROCESS_MIN_WIDTH: u16 = 12;
+
+/// Everything in a table row except the two address columns: borders (2), the `▸ ` selection
+/// marker (2), one space between each of the six columns (5), and the other columns.
+const NON_ADDRESS_WIDTH: u16 =
+    2 + 2 + 5 + PROTO_WIDTH + STATE_WIDTH + PID_WIDTH + PROCESS_MIN_WIDTH;
+
+/// Caps the wanted address column width so both address columns fit in a table `table_width`
+/// wide without squeezing the PROCESS column below its minimum.
+///
+/// Never goes below [`MIN_ADDR_WIDTH`]: on a terminal too narrow even for that, addresses are cut
+/// off as before rather than the layout falling apart.
+fn fit_address_width(wanted: usize, table_width: u16) -> u16 {
+    let room_each = table_width.saturating_sub(NON_ADDRESS_WIDTH) / 2;
+    let wanted = u16::try_from(wanted).unwrap_or(u16::MAX);
+    wanted.min(room_each).max(MIN_ADDR_WIDTH as u16)
+}
+
 /// Draws the stateful socket table with selection highlighting and scroll tracking.
 fn render_socket_table(
     frame: &mut Frame,
@@ -327,13 +353,14 @@ fn render_socket_table(
         ])
     });
 
+    let addr_width = fit_address_width(snap.addr_width, area.width);
     let widths = [
-        Constraint::Length(7),
-        Constraint::Length(13),
-        Constraint::Length(22),
-        Constraint::Length(22),
-        Constraint::Length(9),
-        Constraint::Min(12),
+        Constraint::Length(PROTO_WIDTH),
+        Constraint::Length(STATE_WIDTH),
+        Constraint::Length(addr_width),
+        Constraint::Length(addr_width),
+        Constraint::Length(PID_WIDTH),
+        Constraint::Min(PROCESS_MIN_WIDTH),
     ];
 
     let table = Table::new(rows, widths)
@@ -493,6 +520,7 @@ mod tests {
             show_inspector: true,
             selected_socket: Some(&sock),
             refresh_error: None,
+            addr_width: MIN_ADDR_WIDTH,
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
@@ -555,6 +583,7 @@ mod tests {
             show_inspector: false,
             selected_socket: None,
             refresh_error: Some("permission denied"),
+            addr_width: MIN_ADDR_WIDTH,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(200, 3)).unwrap();
@@ -587,5 +616,73 @@ mod tests {
         for hint in NORMAL_HINTS {
             assert!(joined.contains(hint), "hint split or missing: {hint}");
         }
+    }
+
+    #[test]
+    fn address_columns_fit_the_terminal() {
+        use crate::net_sockets::MAX_ADDR_WIDTH;
+
+        // Wide terminal: the full wanted width.
+        assert_eq!(fit_address_width(30, 200), 30);
+        assert_eq!(
+            fit_address_width(MAX_ADDR_WIDTH, 200),
+            MAX_ADDR_WIDTH as u16
+        );
+
+        // 120 columns leaves (120 - 50) / 2 = 35 per address column.
+        assert_eq!(fit_address_width(MAX_ADDR_WIDTH, 120), 35);
+        assert_eq!(fit_address_width(30, 120), 30);
+
+        // Too narrow even for IPv4: fall back to the original 22.
+        assert_eq!(fit_address_width(MAX_ADDR_WIDTH, 60), MIN_ADDR_WIDTH as u16);
+        assert_eq!(fit_address_width(MIN_ADDR_WIDTH, 0), MIN_ADDR_WIDTH as u16);
+    }
+
+    #[test]
+    fn renders_long_ipv6_address_in_full() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let addr = "[2a00:1450:4009:81f::200e]:443";
+        let sock = SocketEntry {
+            proto: "tcp6",
+            local_addr: "[2001:db8::5]:51514".parse().unwrap(),
+            remote_addr: addr.parse().unwrap(),
+            state: TcpState::Established,
+            uid: 1000,
+            inode: 7,
+            tx_queue: 0,
+            rx_queue: 0,
+        };
+        let proc_map = HashMap::new();
+        let user_names = HashMap::new();
+        let snap = UiSnapshot {
+            sockets: std::slice::from_ref(&sock),
+            proc_map: &proc_map,
+            user_names: &user_names,
+            interval_ms: 1000,
+            paused: false,
+            filter_label: "ALL",
+            proto_label: "ALL",
+            sort_label: "DEFAULT",
+            search_query: "",
+            searching: false,
+            show_inspector: false,
+            selected_socket: None,
+            refresh_error: None,
+            addr_width: crate::net_sockets::address_column_width(std::slice::from_ref(&sock)),
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
+        let mut state = TableState::default();
+        terminal
+            .draw(|frame| render_socket_table(frame, frame.area(), &snap, &mut state))
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let row: String = (0..buf.area.width)
+            .map(|x| buf[(x, 2)].symbol().to_string())
+            .collect();
+        // With the old fixed 22-character column this was cut to "[2a00:1450:4009:81f::2".
+        assert!(row.contains(addr), "address cut off: {row:?}");
     }
 }

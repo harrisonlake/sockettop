@@ -24,6 +24,26 @@ pub fn format_socket_addr(addr: SocketAddr) -> String {
     }
 }
 
+/// Narrowest address column: fits any IPv4 endpoint (`255.255.255.255:65535`, 21 characters)
+/// with a character to spare, so IPv4-only tables look as they always have.
+pub const MIN_ADDR_WIDTH: usize = 22;
+
+/// Widest address column: the longest possible endpoint, a full IPv6 address with brackets and
+/// port (`[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535`, 47 characters).
+pub const MAX_ADDR_WIDTH: usize = 47;
+
+/// Returns the address column width that fits every local and remote endpoint in `sockets`,
+/// as displayed by [`format_socket_addr`], within [`MIN_ADDR_WIDTH`]..=[`MAX_ADDR_WIDTH`].
+pub fn address_column_width(sockets: &[SocketEntry]) -> usize {
+    sockets
+        .iter()
+        .flat_map(|sock| [sock.local_addr, sock.remote_addr])
+        .map(|addr| format_socket_addr(addr).chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(MIN_ADDR_WIDTH, MAX_ADDR_WIDTH)
+}
+
 /// TCP connection states corresponding to kernel hex codes `01`..=`0B`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpState {
@@ -408,6 +428,42 @@ mod tests {
 
         let mapped_unspecified: SocketAddr = "[::ffff:0.0.0.0]:80".parse().unwrap();
         assert_eq!(format_socket_addr(mapped_unspecified), "0.0.0.0:80");
+    }
+
+    // Build a socket fixture with the given local and remote endpoints.
+    fn socket_between(local: &str, remote: &str) -> SocketEntry {
+        SocketEntry {
+            proto: "tcp6",
+            local_addr: local.parse().unwrap(),
+            remote_addr: remote.parse().unwrap(),
+            state: TcpState::Established,
+            uid: 0,
+            inode: 1,
+            tx_queue: 0,
+            rx_queue: 0,
+        }
+    }
+
+    #[test]
+    fn address_column_fits_widest_endpoint_within_limits() {
+        // No sockets, or IPv4 only: keep the original 22-character column.
+        assert_eq!(address_column_width(&[]), MIN_ADDR_WIDTH);
+        let ipv4 = socket_between("192.168.2.5:58746", "146.75.1.91:443");
+        assert_eq!(address_column_width(&[ipv4]), MIN_ADDR_WIDTH);
+
+        // A typical IPv6 endpoint (30 characters) widens the column to fit it exactly.
+        let ipv6 = socket_between("[2a00:1450:4009:81f::200e]:443", "[::]:0");
+        assert_eq!(address_column_width(&[ipv6]), 30);
+
+        // IPv4-mapped IPv6 is displayed as IPv4, so it does not widen the column.
+        let mapped = socket_between("[::ffff:192.168.1.42]:8443", "[::ffff:10.0.0.15]:51514");
+        assert_eq!(address_column_width(&[mapped]), MIN_ADDR_WIDTH);
+
+        // The longest possible endpoint is exactly the maximum.
+        let longest = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535";
+        assert_eq!(longest.len(), MAX_ADDR_WIDTH);
+        let widest = socket_between("[::1]:22", longest);
+        assert_eq!(address_column_width(&[widest]), MAX_ADDR_WIDTH);
     }
 
     #[test]

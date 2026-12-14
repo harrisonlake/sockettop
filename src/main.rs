@@ -24,8 +24,8 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
 
 use net_sockets::{
-    SocketEntry, TcpState, display_state_for_proto, format_socket_addr, parse_proc_net_tcp,
-    parse_proc_net_tcp6, parse_proc_net_udp, parse_proc_net_udp6,
+    SocketEntry, TcpState, address_column_width, display_state_for_proto, format_socket_addr,
+    parse_proc_net_tcp, parse_proc_net_tcp6, parse_proc_net_udp, parse_proc_net_udp6,
 };
 use proc_map::{InodeMap, build_inode_map, owner_label, primary_owner};
 use ui::{UiSnapshot, draw_ui};
@@ -330,12 +330,15 @@ where
 
 /// Formats active sockets and matched process names into a plain-text table for `--once`.
 fn format_socket_table(sockets: &[SocketEntry], proc_map: &InodeMap) -> String {
+    // Size the address columns to the widest address so longer IPv6 rows stay aligned.
+    let w = address_column_width(sockets);
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<6} {:<12} {:<22} {:<22} {:<8} {}\n",
+        "{:<6} {:<12} {:<w$} {:<w$} {:<8} {}\n",
         "PROTO", "STATE", "LOCAL", "REMOTE", "PID", "PROCESS"
     ));
-    out.push_str(&format!("{}\n", "-".repeat(82)));
+    // The rule spans every column up to and including the `PROCESS` heading.
+    out.push_str(&format!("{}\n", "-".repeat(38 + 2 * w)));
 
     for sock in sockets {
         // Kernel-held sockets (such as TIME-WAIT) or restricted PIDs may lack a mapping.
@@ -344,7 +347,7 @@ fn format_socket_table(sockets: &[SocketEntry], proc_map: &InodeMap) -> String {
         let proc_name = owner_label(proc_map, sock.inode).unwrap_or_else(|| "-".to_string());
 
         out.push_str(&format!(
-            "{:<6} {:<12} {:<22} {:<22} {:<8} {}\n",
+            "{:<6} {:<12} {:<w$} {:<w$} {:<8} {}\n",
             sock.proto,
             display_state_for_proto(sock.proto, sock.state),
             format_socket_addr(sock.local_addr),
@@ -588,6 +591,9 @@ fn event_loop(
     let user_names = users::load_user_names(Path::new("/etc/passwd"));
     // Table rows visible on screen, reported by each draw; the step size for `PgUp` / `PgDn`.
     let mut page_rows = 1;
+    // Address column width: only ever grows, so columns don't jump sideways each refresh as
+    // connections open and close. Measured over all sockets, so filtering doesn't change it.
+    let mut addr_width = address_column_width(&all_sockets);
 
     let mut visible_sockets =
         refresh_visible_sockets(&all_sockets, &proc_map, &view, &[], &mut table_state);
@@ -612,6 +618,7 @@ fn event_loop(
                 show_inspector,
                 selected_socket,
                 refresh_error: refresh_error.as_deref(),
+                addr_width,
             };
             page_rows = draw_ui(frame, &snap, &mut table_state);
         })?;
@@ -729,6 +736,7 @@ fn event_loop(
                         all_sockets = sockets;
                         proc_map = map;
                         refresh_error = None;
+                        addr_width = addr_width.max(address_column_width(&all_sockets));
                         visible_sockets = refresh_visible_sockets(
                             &all_sockets,
                             &proc_map,
@@ -908,6 +916,25 @@ mod tests {
             "0".to_string(),
         ];
         assert!(parse_args(args).is_err());
+    }
+
+    #[test]
+    fn once_output_keeps_columns_aligned_with_long_ipv6() {
+        let mut v6 = sample_socket(443, TcpState::Established, 1);
+        v6.proto = "tcp6";
+        v6.remote_addr = "[2a00:1450:4009:81f::200e]:443".parse().unwrap();
+        let v4 = sample_socket(8080, TcpState::Listen, 2);
+
+        let table = format_socket_table(&[v6, v4], &HashMap::new());
+        let lines: Vec<&str> = table.lines().collect();
+
+        // The PID column starts at the same position in the header and in both rows.
+        let pid_col = lines[0].find("PID").unwrap();
+        assert_eq!(&lines[2][pid_col..pid_col + 1], "-");
+        assert_eq!(&lines[3][pid_col..pid_col + 1], "-");
+        assert!(lines[2].contains("[2a00:1450:4009:81f::200e]:443"));
+        // The rule under the header reaches the end of the `PROCESS` heading.
+        assert_eq!(lines[1].len(), lines[0].len());
     }
 
     #[test]
