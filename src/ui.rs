@@ -416,52 +416,121 @@ fn render_inspector(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>, grouped
 }
 
 /// Draws the top bar with visible socket count, active filters, cadence, and live/paused badge.
-fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
-    // Show a trailing cursor block while typing a search query, or "-" when idle and empty.
-    let search_display = if snap.searching {
-        format!("{}_", snap.search_query)
-    } else if snap.search_query.is_empty() {
-        "-".to_string()
-    } else {
-        snap.search_query.to_string()
+/// One `label: value` part of the header, and how readily it is left out when space runs short.
+struct HeaderField {
+    text: String,
+    /// Fields with a lower rank are left out first; `None` is always shown.
+    drop_rank: Option<u8>,
+}
+
+/// Builds the header's fields in display order: the counts, then filter, proto, sort, search and
+/// interval.
+///
+/// When the header is too wide, the interval goes first, then settings still at their defaults,
+/// then active settings. The counts and a search being typed always stay.
+fn header_fields(snap: &UiSnapshot<'_>) -> Vec<HeaderField> {
+    let keep = |text: String| HeaderField {
+        text,
+        drop_rank: None,
+    };
+    // Settings at their default rank below any that the user has changed.
+    let setting = |text: String, is_default: bool, rank: u8| HeaderField {
+        text,
+        drop_rank: Some(if is_default { rank } else { rank + 4 }),
     };
 
-    let mut spans = vec![
-        Span::styled(
-            " socktop ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(match snap.groups {
-            // The process view counts processes and the sockets they hold, sorted by count.
-            Some(groups) => format!(
-                "| processes: {} | sockets: {} | filter: {} | proto: {} | sort: SOCKETS | search: {} | interval: {}ms | ",
-                groups.len(),
-                snap.sockets.len(),
-                snap.filter_label,
-                snap.proto_label,
-                search_display,
-                snap.interval_ms
-            ),
-            None => format!(
-                "| shown: {} | filter: {} | proto: {} | sort: {} | search: {} | interval: {}ms | ",
-                snap.sockets.len(),
-                snap.filter_label,
-                snap.proto_label,
-                snap.sort_label,
-                search_display,
-                snap.interval_ms
-            ),
-        }),
-    ];
+    let mut fields = match snap.groups {
+        // The process view counts processes and the sockets they hold.
+        Some(groups) => vec![
+            keep(format!("processes: {}", groups.len())),
+            keep(format!("sockets: {}", snap.sockets.len())),
+        ],
+        None => vec![keep(format!("shown: {}", snap.sockets.len()))],
+    };
+    fields.push(setting(
+        format!("filter: {}", snap.filter_label),
+        snap.filter_label == "ALL",
+        4,
+    ));
+    fields.push(setting(
+        format!("proto: {}", snap.proto_label),
+        snap.proto_label == "ALL",
+        3,
+    ));
+    // The process view is always sorted by socket count, so its sort label is never a choice.
+    let (sort_label, sort_default) = match snap.groups {
+        Some(_) => ("SOCKETS", true),
+        None => (snap.sort_label, snap.sort_label == "DEFAULT"),
+    };
+    fields.push(setting(format!("sort: {sort_label}"), sort_default, 2));
+    // Show a trailing cursor block while typing a search query, or "-" when idle and empty.
+    fields.push(if snap.searching {
+        keep(format!("search: {}_", snap.search_query))
+    } else if snap.search_query.is_empty() {
+        setting("search: -".to_string(), true, 1)
+    } else {
+        setting(format!("search: {}", snap.search_query), false, 1)
+    });
+    fields.push(HeaderField {
+        text: format!("interval: {}ms", snap.interval_ms),
+        drop_rank: Some(0),
+    });
+    fields
+}
+
+/// Leaves out header fields, lowest rank first, until the header fits in `width` columns.
+/// `fixed` is the width of everything else on the line (the title, LIVE or PAUSED, and so on).
+fn fit_header_fields(mut fields: Vec<HeaderField>, fixed: usize, width: usize) -> Vec<String> {
+    // Each field is drawn as `| text `.
+    let total = |fields: &[HeaderField]| -> usize {
+        fixed
+            + fields
+                .iter()
+                .map(|f| Span::raw(f.text.as_str()).width() + 3)
+                .sum::<usize>()
+    };
+    while total(&fields) > width {
+        let Some(pos) = fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.drop_rank.map(|rank| (rank, i)))
+            .min()
+            .map(|(_, i)| i)
+        else {
+            break;
+        };
+        fields.remove(pos);
+    }
+    fields.into_iter().map(|f| f.text).collect()
+}
+
+fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
+    let title = Span::styled(
+        " socktop ",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    );
+    let owner = snap
+        .owner_filter
+        .map(|owner| format!("process: {owner} [Esc] | "));
+    let status = if snap.paused { "PAUSED" } else { "LIVE" };
+
+    // Fit the fields so LIVE or PAUSED and anything after it stay on screen; the borders take 2.
+    let fixed =
+        title.width() + 2 + owner.as_deref().map_or(0, |o| Span::raw(o).width()) + status.len();
+    let shown = fit_header_fields(
+        header_fields(snap),
+        fixed,
+        usize::from(area.width.saturating_sub(2)),
+    );
+    let fields: String = shown.iter().map(|text| format!("| {text} ")).collect();
+
+    let mut spans = vec![title, Span::raw(format!("{fields}| "))];
 
     // After `Enter` on a process, say which one the list is narrowed to and how to go back.
-    if let Some(owner) = snap.owner_filter {
-        spans.push(Span::styled(
-            format!("process: {owner} [Esc] | "),
-            Style::default().fg(Color::Cyan),
-        ));
+    if let Some(owner) = owner {
+        spans.push(Span::styled(owner, Style::default().fg(Color::Cyan)));
     }
 
     if snap.paused {
@@ -631,16 +700,20 @@ impl GroupColumn {
 /// Width of the process table's PID column: the largest Linux PID (4194304) has 7 digits.
 const GROUP_PID_WIDTH: u16 = 7;
 
+/// Spaces between the process table's columns, so a count never runs into the name after it.
+const GROUP_COLUMN_SPACING: u16 = 2;
+
 /// Picks the count columns that fit in a table `table_width` wide, so PIDs and process names are
 /// never cut off: TCP and UDP are dropped first, then HOSTS.
 fn group_columns(table_width: u16) -> Vec<GroupColumn> {
     use GroupColumn::*;
     // Borders (2) and the `▸ ` marker (2), plus the new-connection mark, PID, and PROCESS columns
-    // with one space after each of the first two.
-    let fixed = 2 + 2 + (NEW_MARK_WIDTH + 1) + (GROUP_PID_WIDTH + 1) + PROCESS_MIN_WIDTH;
+    // with the gap after each of the first two.
+    let gap = GROUP_COLUMN_SPACING;
+    let fixed = 2 + 2 + (NEW_MARK_WIDTH + gap) + (GROUP_PID_WIDTH + gap) + PROCESS_MIN_WIDTH;
     let width = |cols: &[GroupColumn]| -> u16 {
         cols.iter()
-            .map(|c| c.heading().len() as u16 + 1)
+            .map(|c| c.heading().len() as u16 + gap)
             .sum::<u16>()
             + fixed
     };
@@ -721,6 +794,7 @@ fn render_group_table(
 
     let table = Table::new(rows, widths)
         .header(header)
+        .column_spacing(GROUP_COLUMN_SPACING)
         .block(Block::default().borders(Borders::ALL).title("Processes"))
         .row_highlight_style(
             Style::default()
@@ -1276,9 +1350,104 @@ mod tests {
             group_columns(120),
             [Sockets, Tcp, Udp, Listen, Established, Hosts]
         );
-        // The app's terminal panel is about 55 columns wide.
-        assert_eq!(group_columns(55), [Sockets, Listen, Established, Hosts]);
-        assert_eq!(group_columns(48), [Sockets, Listen, Established]);
-        assert_eq!(group_columns(20), [Sockets]);
+        // Each step drops columns exactly when the next width no longer fits.
+        assert_eq!(
+            group_columns(69),
+            [Sockets, Tcp, Udp, Listen, Established, Hosts]
+        );
+        assert_eq!(group_columns(68), [Sockets, Listen, Established, Hosts]);
+        assert_eq!(group_columns(59), [Sockets, Listen, Established, Hosts]);
+        assert_eq!(group_columns(58), [Sockets, Listen, Established]);
+        assert_eq!(group_columns(52), [Sockets, Listen, Established]);
+        assert_eq!(group_columns(51), [Sockets]);
+    }
+
+    /// Header fields with the given drop ranks, for testing [`fit_header_fields`].
+    fn fields(spec: &[(&str, Option<u8>)]) -> Vec<HeaderField> {
+        spec.iter()
+            .map(|(text, drop_rank)| HeaderField {
+                text: text.to_string(),
+                drop_rank: *drop_rank,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn header_fields_are_dropped_lowest_rank_first() {
+        let spec = [
+            ("shown: 40", None),
+            ("filter: ALL", Some(4)),
+            ("search: nginx", Some(5)),
+            ("interval: 1000ms", Some(0)),
+        ];
+        // Each field takes its length plus 3 (`| ` and a space); 10 more for the rest of the line.
+        let all = 10 + (9 + 3) + (11 + 3) + (13 + 3) + (16 + 3);
+        assert_eq!(fit_header_fields(fields(&spec), 10, all).len(), 4);
+        // The interval goes first, then the default filter, then the active search.
+        assert_eq!(
+            fit_header_fields(fields(&spec), 10, all - 1),
+            ["shown: 40", "filter: ALL", "search: nginx"]
+        );
+        assert_eq!(
+            fit_header_fields(fields(&spec), 10, all - 20),
+            ["shown: 40", "search: nginx"]
+        );
+        // Fields that must stay are kept even when nothing fits.
+        assert_eq!(fit_header_fields(fields(&spec), 10, 5), ["shown: 40"]);
+    }
+
+    #[test]
+    fn narrow_header_keeps_live_on_screen() {
+        use crate::groups::group_by_process;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let sockets = [SocketEntry {
+            proto: "tcp",
+            local_addr: "10.0.0.2:5000".parse().unwrap(),
+            remote_addr: "1.1.1.1:443".parse().unwrap(),
+            state: TcpState::Established,
+            uid: 1000,
+            inode: 1,
+            tx_queue: 0,
+            rx_queue: 0,
+        }];
+        let proc_map: InodeMap = HashMap::new();
+        let groups = group_by_process(&sockets, &proc_map);
+        let user_names = HashMap::new();
+        let new = HashSet::new();
+        for (grouped, width) in [(false, 80), (true, 80), (true, 116), (false, 60)] {
+            let snap = UiSnapshot {
+                sockets: &sockets,
+                proc_map: &proc_map,
+                user_names: &user_names,
+                interval_ms: 1000,
+                paused: false,
+                filter_label: "ALL",
+                proto_label: "ALL",
+                sort_label: "DEFAULT",
+                search_query: "",
+                searching: false,
+                show_inspector: false,
+                selected_socket: None,
+                refresh_error: None,
+                addr_width: MIN_ADDR_WIDTH,
+                hidden_owner_hint: None,
+                as_root: false,
+                new_sockets: &new,
+                groups: grouped.then_some(groups.as_slice()),
+                selected_group: None,
+                owner_filter: None,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+            terminal
+                .draw(|frame| render_header(frame, frame.area(), &snap))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let line: String = (0..width)
+                .map(|x| buf[(x, 1)].symbol().to_string())
+                .collect();
+            assert!(line.contains("| LIVE"), "width {width}: {line}");
+            assert!(!line.contains("interval"), "width {width}: {line}");
+        }
     }
 }
