@@ -22,7 +22,7 @@ _socktop() {
             ;;
     esac
 
-    mapfile -t COMPREPLY < <(compgen -W "--once --json --group --numeric --proto --state --search --interval-ms --version --help -n -V -h" -- "$cur")
+    mapfile -t COMPREPLY < <(compgen -W "--once --json --group --numeric --resolve --proto --state --search --interval-ms --version --help -n -r -V -h" -- "$cur")
 }
 
 complete -F _socktop socktop

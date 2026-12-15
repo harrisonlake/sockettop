@@ -164,6 +164,8 @@ pub struct SocketEntry {
     /// Byte counters and live rates of a TCP connection, from the kernel's socket
     /// diagnostics; `None` for other sockets, and for TCP sockets the kernel has no counters for.
     pub traffic: Option<Traffic>,
+    /// Host name of the remote address, from a reverse DNS lookup; only with `r` / `--resolve`.
+    pub remote_host: Option<String>,
 }
 
 /// The type of a Unix domain socket, from the `Type` column of `/proc/net/unix`.
@@ -339,6 +341,7 @@ fn parse_socket_line(
         rx_queue,
         unix: None,
         traffic: None,
+        remote_host: None,
     })
 }
 
@@ -478,6 +481,7 @@ pub fn parse_unix_line(line: &str) -> Result<SocketEntry, String> {
             peer: None,
         }),
         traffic: None,
+        remote_host: None,
     })
 }
 
@@ -648,6 +652,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         }
     }
 

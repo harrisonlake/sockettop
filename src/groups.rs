@@ -178,6 +178,67 @@ pub fn group_by_process(sockets: &[SocketEntry], proc_map: &InodeMap) -> Vec<Pro
     groups
 }
 
+/// Order of the process view (`s` there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupSort {
+    /// Most sockets first.
+    #[default]
+    Sockets,
+    /// Busiest first: by current combined speed.
+    Traffic,
+    /// By process name.
+    Name,
+}
+
+impl GroupSort {
+    /// The next order when pressing `s`; traffic is skipped in the Unix view, which has none.
+    pub fn next(self, unix: bool) -> Self {
+        match self {
+            Self::Sockets if !unix => Self::Traffic,
+            Self::Sockets | Self::Traffic => Self::Name,
+            Self::Name => Self::Sockets,
+        }
+    }
+
+    /// Drops the traffic order in the Unix view.
+    pub fn sanitize(self, unix: bool) -> Self {
+        if unix && self == Self::Traffic {
+            Self::Sockets
+        } else {
+            self
+        }
+    }
+
+    /// Short uppercase label for the header.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sockets => "SOCKETS",
+            Self::Traffic => "TRAFFIC",
+            Self::Name => "NAME",
+        }
+    }
+}
+
+/// Puts `groups` in `order`. The no-owner group always stays last; ties fall back to the
+/// default order (most sockets, then name), so rows don't swap places between refreshes.
+pub fn sort_groups(groups: &mut [ProcessGroup], order: GroupSort) {
+    let speed = |g: &ProcessGroup| g.rate.map_or(0.0, |r| r.down + r.up);
+    groups.sort_by(|a, b| {
+        let primary = match order {
+            GroupSort::Sockets => std::cmp::Ordering::Equal,
+            GroupSort::Traffic => speed(b).total_cmp(&speed(a)),
+            GroupSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        };
+        a.pid
+            .is_none()
+            .cmp(&b.pid.is_none())
+            .then(primary)
+            .then(b.sockets.cmp(&a.sockets))
+            .then(a.name.cmp(&b.name))
+            .then(a.pid.cmp(&b.pid))
+    });
+}
+
 /// Formats groups as the plain-text table printed by `--once --group`.
 pub fn format_group_table(groups: &[ProcessGroup]) -> String {
     let mut out = format!(
@@ -230,6 +291,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         }
     }
 
@@ -361,5 +423,38 @@ mod tests {
             lines[5],
             "-              2     2     0      0     1     1  (no owner)"
         );
+    }
+
+    #[test]
+    fn sorts_processes_by_traffic_or_name_with_no_owner_last() {
+        use crate::diag::Rate;
+        let group = |pid: Option<u32>, name: &str, sockets, speed: f64| {
+            let one = sock("tcp", "1.1.1.1:1", "2.2.2.2:2", TcpState::Established, 1);
+            let mut g = group_by_process(&[one], &InodeMap::new()).remove(0);
+            g.pid = pid;
+            g.name = name.to_string();
+            g.sockets = sockets;
+            g.rate = (speed > 0.0).then_some(Rate {
+                down: speed,
+                up: 0.0,
+            });
+            g
+        };
+        let mut groups = vec![
+            group(None, "-", 50, 9_000.0),
+            group(Some(1), "zsh", 9, 0.0),
+            group(Some(2), "Firefox", 3, 5_000.0),
+            group(Some(3), "curl", 1, 80_000.0),
+        ];
+        let order = |groups: &[ProcessGroup]| groups.iter().map(|g| g.pid).collect::<Vec<_>>();
+        sort_groups(&mut groups, GroupSort::Traffic);
+        assert_eq!(order(&groups), [Some(3), Some(2), Some(1), None]);
+        sort_groups(&mut groups, GroupSort::Name);
+        assert_eq!(order(&groups), [Some(3), Some(2), Some(1), None]);
+        sort_groups(&mut groups, GroupSort::Sockets);
+        assert_eq!(order(&groups), [Some(1), Some(2), Some(3), None]);
+        assert_eq!(GroupSort::Sockets.next(false), GroupSort::Traffic);
+        assert_eq!(GroupSort::Sockets.next(true), GroupSort::Name);
+        assert_eq!(GroupSort::Traffic.sanitize(true), GroupSort::Sockets);
     }
 }

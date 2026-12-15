@@ -52,12 +52,21 @@ fn push_optional_string(out: &mut String, value: Option<&str>) {
 
 /// Appends an endpoint as `{"address": "...", "port": N, "service": "..." | null}`. The address
 /// is shown as in the table (see [`display_ip`]), so `jq` filters on an IPv4 address match both
-/// kinds of socket. `service` is the port's name from `/etc/services`, such as `https`.
-fn push_endpoint(out: &mut String, proto: &str, addr: SocketAddr, names: Option<&ServiceNames>) {
+/// kinds of socket. `service` is the port's name from `/etc/services`, such as `https`, and
+/// `host` the address's host name, looked up only with `--resolve`.
+fn push_endpoint(
+    out: &mut String,
+    proto: &str,
+    addr: SocketAddr,
+    names: Option<&ServiceNames>,
+    host: Option<&str>,
+) {
     out.push_str("{\"address\": ");
     push_string(out, &display_ip(addr).to_string());
     let _ = write!(out, ", \"port\": {}, \"service\": ", addr.port());
     push_optional_string(out, names.and_then(|n| n.name(proto, addr.port())));
+    out.push_str(", \"host\": ");
+    push_optional_string(out, host);
     out.push('}');
 }
 
@@ -100,9 +109,15 @@ fn push_socket(
         out.push_str(", \"local\": null, \"remote\": null");
     } else {
         out.push_str(", \"local\": ");
-        push_endpoint(out, sock.proto, sock.local_addr, names);
+        push_endpoint(out, sock.proto, sock.local_addr, names, None);
         out.push_str(", \"remote\": ");
-        push_endpoint(out, sock.proto, sock.remote_addr, names);
+        push_endpoint(
+            out,
+            sock.proto,
+            sock.remote_addr,
+            names,
+            sock.remote_host.as_deref(),
+        );
     }
     out.push_str(", \"uid\": ");
     match sock.uid {
@@ -203,6 +218,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         }
     }
 
@@ -250,8 +266,8 @@ mod tests {
             concat!(
                 "{\"hidden_owners\": 0, \"sockets\": [\n",
                 "  {\"proto\": \"tcp6\", \"state\": \"ESTABLISHED\", ",
-                "\"local\": {\"address\": \"192.168.1.42\", \"port\": 8443, \"service\": null}, ",
-                "\"remote\": {\"address\": \"2001:db8::10\", \"port\": 51514, \"service\": null}, ",
+                "\"local\": {\"address\": \"192.168.1.42\", \"port\": 8443, \"service\": null, \"host\": null}, ",
+                "\"remote\": {\"address\": \"2001:db8::10\", \"port\": 51514, \"service\": null, \"host\": null}, ",
                 "\"uid\": 1000, \"user\": \"alice\", \"inode\": 42, \"tx_queue\": 16, \"rx_queue\": 0, \"traffic\": null, ",
                 "\"owners\": [{\"pid\": 100, \"name\": \"nginx\", \"cmdline\": \"nginx: master process\"}, ",
                 "{\"pid\": 101, \"name\": \"nginx\", \"cmdline\": null}]}\n",
@@ -318,13 +334,13 @@ mod tests {
         let json = format_sockets_json(&[sock], &HashMap::new(), &HashMap::new(), Some(&names));
         assert!(
             json.contains(
-                r#""local": {"address": "192.168.2.102", "port": 44276, "service": null}"#
+                r#""local": {"address": "192.168.2.102", "port": 44276, "service": null, "host": null}"#
             ),
             "{json}"
         );
         assert!(
             json.contains(
-                r#""remote": {"address": "140.82.112.25", "port": 443, "service": "https"}"#
+                r#""remote": {"address": "140.82.112.25", "port": 443, "service": "https", "host": null}"#
             ),
             "{json}"
         );

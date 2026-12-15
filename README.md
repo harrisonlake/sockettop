@@ -22,6 +22,9 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **JSON Output for Scripts:** `--json` prints one snapshot as JSON and exits: every socket with its protocol, state, endpoints, user, inode, queue sizes, and all owning processes with their command lines, ready to pipe into `jq`.
 * **Unix Domain Sockets (`--proto unix`):** Press `p` until the header says `UNIX`, or start with `--proto unix`, to see the local sockets programs use to talk to each other (D-Bus, Wayland, PipeWire, Docker and the like) from `/proc/net/unix`. The table shows each socket's type (`stream`, `dgram`, `seqpacket`), state (`LISTEN`, `CONNECTED`, `UNCONN`), path, and owning process. Abstract names start with `@`; unnamed sockets, such as the client end of most connections, show `-`. Filters, search (by path), sorting (`s`: by path), the process view, the inspector, `--once`, and `--json` all work on them. They are a separate mode rather than part of `ALL` because a desktop typically has hundreds of them.
 * **Live Traffic (`t`):** Every TCP connection shows how fast it is downloading and uploading right now (`↓1.2M ↑ 40K`, per second), and the process view adds up each program's connections, so you can see at a glance what is using the network. Idle connections leave the column blank so busy ones stand out, and `s` can sort the busiest first. The inspector adds totals sent and received, round-trip time, and retransmits. The column is the first to go on a narrower terminal, so it never squeezes the addresses, and `t` hides it. The figures come from the kernel's socket diagnostics (the interface `ss` uses), which normal users can read for every socket; UDP has no such counters. `--json` includes each TCP connection's totals.
+* **Traffic History:** The inspector graphs the selected connection's or process's download and upload speed over the last minute (`▁▂▅█▃`), each scaled to its own peak, so you can tell a steady stream from bursts.
+* **Host Names (`r`, `--resolve`):** Shows who a connection is with, such as `lb-140-82-112-25.github.com:https` instead of `140.82.112.25:https`. Off by default, because each remote address is sent to your DNS server for a reverse lookup. Lookups run in the background so the table never waits, each address is looked up once, and long names keep their end (`…github.com:https`) so the domain stays readable. Search matches host names too, and the process view's "Talking to" list uses them. With `--once` and `--json`, socktop waits up to two seconds for the answers; `--json` adds a `host` field to each endpoint.
+* **Process View Sorting:** `s` in the process view sorts by socket count, traffic (busiest program first), or name.
 * **Unix Peers:** For a connected Unix socket the inspector shows what is on the other end: its process and, when it is the listening side, its path. `--json` gives the peer's inode as `peer`.
 * **Service Names (`n`):** Ports are shown by their names from `/etc/services`, such as `140.82.112.25:https` or `127.0.0.53:domain`, read once at startup with no network lookups. Ports from the kernel's ephemeral range (the random local port of an outgoing connection) keep their numbers, since a name registered for such a port has nothing to do with the connection. Press `n` or start with `-n` / `--numeric` for plain port numbers. Search matches names too, so `/https` finds every connection to port 443, and the inspector shows both (`140.82.112.25:443 (https)`).
 * **Raw Sockets (`--proto raw`):** The sockets `ping`, DHCP clients and packet tools use, from `/proc/net/raw` and `raw6`. They are part of `ALL`; their "port" is the IP protocol they receive, shown by name (`[::]:ipv6-icmp`).
@@ -34,7 +37,7 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 
 ## Architecture
 
-`socktop` is organized into ten focused modules:
+`socktop` is organized into eleven focused modules:
 
 * **`src/main.rs`:** Parses CLI flags (`--once`, `--json`, the filter flags, `--interval-ms`, `--version`, `--help`), tracks newly opened connections, handles keyboard and mouse input, manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
 * **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6,raw,raw6,unix}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
@@ -43,6 +46,7 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **`src/groups.rs`:** Groups sockets by owning process for the `P` view and `--once --group`: per-process counts, listening addresses, and remote hosts.
 * **`src/json.rs`:** Formats a snapshot as JSON for `--json`, written by hand (with full string escaping) to keep dependencies to a minimum.
 * **`src/diag.rs`:** Talks to the kernel's netlink socket diagnostics (`sock_diag`) for TCP byte counters, round-trip times and retransmits, and the peers of Unix sockets, and turns successive counters into speeds.
+* **`src/resolve.rs`:** Looks up host names for remote addresses on background threads through the system resolver, caching every answer; used only with `r` / `--resolve`.
 * **`src/services.rs`:** Reads `/etc/services`, `/etc/protocols`, and the ephemeral port range to name ports (`443` → `https`) and the IP protocols of raw sockets.
 * **`src/clipboard.rs`:** Builds the OSC 52 escape sequence (with its own small base64 encoder) that asks the terminal to put copied text on the clipboard.
 * **`src/ui.rs`:** Renders the status header, scrollable socket table, optional `[i]` socket inspector pane, and context-sensitive footer using `ratatui`.
@@ -108,13 +112,14 @@ cargo run -- --version
 
 ```json
 {"hidden_owners": 0, "sockets": [
-  {"proto": "tcp", "state": "LISTEN", "local": {"address": "127.0.0.1", "port": 8080, "service": "http-alt"}, "remote": {"address": "0.0.0.0", "port": 0, "service": null}, "uid": 1000, "user": "alice", "inode": 42100, "tx_queue": 0, "rx_queue": 0, "traffic": {"bytes_sent": 0, "bytes_received": 0, "rtt_ms": 0.000, "retransmits": 0}, "owners": [{"pid": 1200, "name": "python3", "cmdline": "python3 -m http.server 8080"}]}
+  {"proto": "tcp", "state": "LISTEN", "local": {"address": "127.0.0.1", "port": 8080, "service": "http-alt", "host": null}, "remote": {"address": "0.0.0.0", "port": 0, "service": null, "host": null}, "uid": 1000, "user": "alice", "inode": 42100, "tx_queue": 0, "rx_queue": 0, "traffic": {"bytes_sent": 0, "bytes_received": 0, "rtt_ms": 0.000, "retransmits": 0}, "owners": [{"pid": 1200, "name": "python3", "cmdline": "python3 -m http.server 8080"}]}
 ]}
 ```
 
 * `state` uses the same labels as the table (`ESTABLISHED`, `LISTEN`, `UNCONN`, ...).
 * `address` is shown as in the table: IPv4-mapped IPv6 is unwrapped to plain IPv4.
 * `traffic` holds a TCP connection's totals from the kernel: `bytes_sent` (data sent, retransmissions included), `bytes_received`, `rtt_ms`, and `retransmits`; `null` for other sockets. A single snapshot has no speeds; watch them in the TUI.
+* `host` is the address's host name from a reverse DNS lookup, only with `--resolve` (otherwise `null`, as it is for the local address and for addresses without a name).
 * `service` is the port's name from `/etc/services` (`null` for unnamed and ephemeral ports, and always with `--numeric`). For raw sockets, `port` is the IP protocol number and `service` its name.
 * `user` is `null` when the UID has no entry in `/etc/passwd`; `cmdline` is `null` for kernel threads.
 * `hidden_owners` counts the listed sockets whose owner exists but could not be read because it belongs to another user; running with `sudo` reveals them.
@@ -160,13 +165,14 @@ git push origin master v0.2.1
 | `/` | Normal | Enter live search mode |
 | `f` | Normal | Cycle socket state filter (adapted to active protocol filter) |
 | `p` | Normal | Cycle protocol filter (`ALL` -> `TCP` -> `UDP` -> `RAW` -> `UNIX`); `ALL` is every TCP, UDP, and raw socket |
-| `s` | Sockets | Cycle sort mode (`DEFAULT` -> `LOCAL-PORT` -> `REMOTE-PORT` -> `PID` -> `TRAFFIC`; for Unix sockets `DEFAULT` -> `PATH` -> `PID`); the process view is always sorted by socket count |
+| `s` | Normal | Cycle sort mode (`DEFAULT` -> `LOCAL-PORT` -> `REMOTE-PORT` -> `PID` -> `TRAFFIC`; for Unix sockets `DEFAULT` -> `PATH` -> `PID`); in the process view `SOCKETS` -> `TRAFFIC` -> `NAME` |
 | `P` | Normal | Switch between one row per socket and one row per process |
 | `Enter` | Processes | List the selected process's sockets |
 | `Esc` | Normal | Go back to all sockets after `Enter` on a process |
 | `i` | Normal | Toggle the socket or process details inspector pane |
 | `n` | Normal | Switch between service names (`:https`) and port numbers (`:443`) |
 | `t` | Normal | Show or hide the live TRAFFIC column |
+| `r` | Normal | Turn host names for remote addresses on or off (looked up via DNS) |
 | `?` | Normal | Show every key; any key closes it |
 | `y` | Normal | Copy the remote address (local for listening or unconnected sockets), or a Unix socket's path; in the process view, the PID |
 | `Y` | Normal | Copy the owner's PID; in the process view, the full command line |

@@ -1,4 +1,4 @@
-.TH SOCKTOP 1 "2026-12-15" "socktop 0.7.0" "User Commands"
+.TH SOCKTOP 1 "2026-12-15" "socktop 0.8.0" "User Commands"
 .SH NAME
 socktop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the processes that own them
 .SH SYNOPSIS
@@ -6,6 +6,7 @@ socktop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the proc
 .RB [ \-\-once " | " \-\-json ]
 .RB [ \-\-group ]
 .RB [ \-\-numeric ]
+.RB [ \-\-resolve ]
 .RB [ \-\-proto
 .IR protocol ]
 .RB [ \-\-state
@@ -68,6 +69,15 @@ prints that table; otherwise the interactive view starts in it.
 .TP
 .BR \-n ", " \-\-numeric
 Show port numbers instead of service names.
+.TP
+.BR \-r ", " \-\-resolve
+Show host names for remote addresses, looked up through the system resolver
+(reverse DNS). Each address is sent to your DNS server, so this is off by default.
+With
+.B \-\-once
+and
+.BR \-\-json ,
+socktop waits up to two seconds for the answers.
 .TP
 .BI \-\-proto " protocol"
 Show only
@@ -152,6 +162,9 @@ For Unix sockets: default, path, PID.
 .TP
 .B P
 Switch between one row per socket and one row per process.
+In the process view,
+.B s
+sorts by sockets, traffic, or name.
 .TP
 .B Enter
 In the process view, list the selected process's sockets;
@@ -173,8 +186,13 @@ Switch between service names and port numbers.
 .TP
 .B t
 Show or hide live traffic: each TCP connection's download and upload speed, and each
-process's total in the process view. The inspector shows totals, round-trip time and
-retransmits; for a connected Unix socket, the process at the other end.
+process's total in the process view. The inspector shows totals, round-trip time,
+retransmits and a graph of the last minute; for a connected Unix socket, the process at
+the other end.
+.TP
+.B r
+Turn host names for remote addresses on or off; see
+.BR \-\-resolve .
 .TP
 .B ?
 Show every key; any key closes it.

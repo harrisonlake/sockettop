@@ -10,11 +10,12 @@ mod groups;
 mod json;
 mod net_sockets;
 mod proc_map;
+mod resolve;
 mod services;
 mod ui;
 mod users;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -31,7 +32,9 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
 
-use groups::{GroupKey, ProcessGroup, format_group_table, group_by_process};
+use groups::{
+    GroupKey, GroupSort, ProcessGroup, format_group_table, group_by_process, sort_groups,
+};
 use net_sockets::{
     SocketEntry, SocketKey, TcpState, address_column_width_named, display_ip,
     display_state_for_proto, format_socket_addr, parse_proc_net_raw, parse_proc_net_raw6,
@@ -75,14 +78,15 @@ impl Default for CliConfig {
 
 /// Usage text printed by `--help` (stdout) and after invalid arguments (stderr).
 const USAGE: &str = "\
-usage: socktop [--once | --json] [--group] [--numeric] [--proto <p>] [--state <s>]
-               [--search <text>] [--interval-ms <ms>]
+usage: socktop [--once | --json] [--group] [--numeric] [--resolve]
+               [--proto <p>] [--state <s>] [--search <text>] [--interval-ms <ms>]
 
   --once              print one plain-text snapshot to stdout and exit
   --json              print one snapshot as JSON to stdout and exit
   --group             one row per process with its socket counts (with --once, or the starting
                       view; P switches views in the interactive view)
   -n, --numeric       show port numbers instead of service names (443, not https)
+  -r, --resolve       show host names for remote addresses (sends them to your DNS server)
   --proto <p>         show only all (TCP, UDP, raw), tcp, udp, raw, or unix sockets
   --state <s>         show only all, established, listen, close-wait, time-wait, or unconn sockets
                       (connected is the same as established, for unix sockets)
@@ -495,6 +499,7 @@ where
             "--search" => cfg.view.search_query = flag_value(&mut iter, "--search")?,
             "--group" => cfg.view.grouped = true,
             "--numeric" | "-n" => cfg.view.numeric = true,
+            "--resolve" | "-r" => cfg.view.resolve = true,
             "--interval-ms" => {
                 let val = flag_value(&mut iter, "--interval-ms")?;
                 let parsed = val
@@ -554,15 +559,30 @@ fn format_socket_table(
     proc_map: &InodeMap,
     names: Option<&services::ServiceNames>,
 ) -> String {
-    // Size the address columns to the widest address so longer IPv6 rows stay aligned.
+    // Size the address columns to the widest address (or host name) so every row stays aligned.
+    let remote = |sock: &SocketEntry| {
+        services::format_endpoint(
+            names,
+            sock.proto,
+            sock.remote_addr,
+            sock.remote_host.as_deref(),
+        )
+    };
     let w = address_column_width_named(sockets, names);
+    let wr = w.max(
+        sockets
+            .iter()
+            .map(|s| remote(s).chars().count())
+            .max()
+            .unwrap_or(0),
+    );
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<6} {:<12} {:<w$} {:<w$} {:<8} {}\n",
+        "{:<6} {:<12} {:<w$} {:<wr$} {:<8} {}\n",
         "PROTO", "STATE", "LOCAL", "REMOTE", "PID", "PROCESS"
     ));
     // The rule spans every column up to and including the `PROCESS` heading.
-    out.push_str(&format!("{}\n", "-".repeat(38 + 2 * w)));
+    out.push_str(&format!("{}\n", "-".repeat(38 + w + wr)));
 
     for sock in sockets {
         // Kernel-held sockets (such as TIME-WAIT) or restricted PIDs may lack a mapping.
@@ -571,11 +591,11 @@ fn format_socket_table(
         let proc_name = owner_label(proc_map, sock.inode).unwrap_or_else(|| "-".to_string());
 
         out.push_str(&format!(
-            "{:<6} {:<12} {:<w$} {:<w$} {:<8} {}\n",
+            "{:<6} {:<12} {:<w$} {:<wr$} {:<8} {}\n",
             sock.proto,
             display_state_for_proto(sock.proto, sock.state),
             services::format_addr(names, sock.proto, sock.local_addr),
-            services::format_addr(names, sock.proto, sock.remote_addr),
+            remote(sock),
             pid_str,
             proc_name,
         ));
@@ -704,8 +724,7 @@ fn format_unix_table(sockets: &[SocketEntry], proc_map: &InodeMap) -> String {
 
 /// Prints a single plain-text snapshot to stdout.
 fn print_once(view: &ViewOptions) -> io::Result<()> {
-    let (all_sockets, proc_map) = load_snapshot(&mut diag::TrafficMeter::default())?;
-    let sockets = filtered_snapshot(&all_sockets, &proc_map, view);
+    let (sockets, proc_map) = one_shot_snapshot(view)?;
     let rendered = if view.grouped {
         format_group_table(&group_by_process(&sockets, &proc_map))
     } else if view.proto_filter == ProtoFilter::Unix {
@@ -723,8 +742,7 @@ fn print_once(view: &ViewOptions) -> io::Result<()> {
 
 /// Prints a single JSON snapshot to stdout for scripts (see [`json::format_sockets_json`]).
 fn print_json(view: &ViewOptions) -> io::Result<()> {
-    let (all_sockets, proc_map) = load_snapshot(&mut diag::TrafficMeter::default())?;
-    let sockets = filtered_snapshot(&all_sockets, &proc_map, view);
+    let (sockets, proc_map) = one_shot_snapshot(view)?;
     let user_names = users::load_user_names(Path::new("/etc/passwd"));
     let names = (!view.numeric).then(services::system);
     let rendered = json::format_sockets_json(&sockets, &proc_map, &user_names, names);
@@ -844,6 +862,15 @@ fn matches_search(entry: &SocketEntry, proc_map: &InodeMap, query: &str) -> bool
     let local_port = entry.local_addr.port().to_string();
     let remote_port = entry.remote_addr.port().to_string();
 
+    // Host names, when looked up (`r`).
+    if entry
+        .remote_host
+        .as_deref()
+        .is_some_and(|host| host.to_ascii_lowercase().contains(&needle))
+    {
+        return true;
+    }
+
     // Service names, such as `https` for port 443, whether or not the table shows them.
     let names = services::system();
     let service_match = [entry.local_addr.port(), entry.remote_addr.port()]
@@ -900,6 +927,10 @@ struct ViewOptions {
     numeric: bool,
     /// Hides the TRAFFIC column (`t`).
     hide_traffic: bool,
+    /// Shows host names for remote addresses (`r`, `--resolve`).
+    resolve: bool,
+    /// Order of the process view (`s` there).
+    group_sort: GroupSort,
 }
 
 impl Default for ViewOptions {
@@ -914,6 +945,8 @@ impl Default for ViewOptions {
             owner_filter: None,
             numeric: false,
             hide_traffic: false,
+            resolve: false,
+            group_sort: GroupSort::Sockets,
         }
     }
 }
@@ -975,6 +1008,7 @@ fn rebuild_view(
             .map(ProcessGroup::key);
         *sockets = filtered_snapshot(all_sockets, proc_map, view);
         *groups = group_by_process(sockets, proc_map);
+        sort_groups(groups, view.group_sort);
         select_group(table_state, groups, selected);
     } else {
         *sockets = refresh_visible_sockets(all_sockets, proc_map, view, sockets, table_state);
@@ -1024,6 +1058,69 @@ fn load_snapshot(meter: &mut diag::TrafficMeter) -> io::Result<(Vec<SocketEntry>
     fill_diagnostics(&mut sockets, meter, Instant::now());
     Ok((sockets, proc_map))
 }
+
+/// Sets each connection's remote host name from `resolver`, starting lookups for addresses not
+/// seen before; with no resolver (host names off), clears them.
+fn fill_hosts(sockets: &mut [SocketEntry], mut resolver: Option<&mut resolve::Resolver>) {
+    for sock in sockets.iter_mut() {
+        sock.remote_host = match (&mut resolver, &sock.unix) {
+            (Some(resolver), None) => resolver
+                .name(display_ip(sock.remote_addr))
+                .map(str::to_string),
+            _ => None,
+        };
+    }
+}
+
+/// The filtered sockets for `--once` and `--json`, with host names when asked for. A search
+/// may match host names, so then every socket is looked up before filtering; otherwise only
+/// the ones printed.
+fn one_shot_snapshot(view: &ViewOptions) -> io::Result<(Vec<SocketEntry>, InodeMap)> {
+    let (mut all_sockets, proc_map) = load_snapshot(&mut diag::TrafficMeter::default())?;
+    if view.resolve && !view.search_query.trim().is_empty() {
+        resolve_once(&mut all_sockets);
+    }
+    let mut sockets = filtered_snapshot(&all_sockets, &proc_map, view);
+    if view.resolve && view.search_query.trim().is_empty() {
+        resolve_once(&mut sockets);
+    }
+    Ok((sockets, proc_map))
+}
+
+/// Widest REMOTE text with host names, up to [`MAX_HOST_WIDTH`].
+fn host_column_width(sockets: &[SocketEntry], names: Option<&services::ServiceNames>) -> usize {
+    sockets
+        .iter()
+        .filter_map(|s| {
+            let host = s.remote_host.as_deref()?;
+            Some(
+                services::format_endpoint(names, s.proto, s.remote_addr, Some(host))
+                    .chars()
+                    .count(),
+            )
+        })
+        .max()
+        .unwrap_or(0)
+        .min(MAX_HOST_WIDTH)
+}
+
+/// Longest REMOTE column the TUI makes room for; longer host names keep their end.
+const MAX_HOST_WIDTH: usize = 60;
+
+/// Looks up the remote host names of `sockets` and waits for them, for one-shot output.
+fn resolve_once(sockets: &mut [SocketEntry]) {
+    let mut resolver = resolve::Resolver::new();
+    let ips: Vec<_> = sockets
+        .iter()
+        .filter(|s| s.unix.is_none())
+        .map(|s| display_ip(s.remote_addr))
+        .collect();
+    resolver.resolve_all(ips, ONE_SHOT_RESOLVE_TIMEOUT);
+    fill_hosts(sockets, Some(&mut resolver));
+}
+
+/// How long `--once --resolve` and `--json --resolve` wait for host names before printing.
+const ONE_SHOT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Adds what `/proc/net` lacks, from the kernel's socket diagnostics: TCP traffic (speeds from
 /// `meter`'s previous snapshot) and the peer of each connected Unix socket.
@@ -1099,6 +1196,50 @@ impl NewSockets {
     }
 }
 
+/// Speeds kept for each connection and process, one per refresh: a minute at the default
+/// interval.
+const HISTORY_LEN: usize = 60;
+
+/// Recent speeds of each connection (by inode) and each process, for the inspector's graph.
+#[derive(Default)]
+struct TrafficHistory {
+    sockets: HashMap<u64, VecDeque<diag::Rate>>,
+    groups: HashMap<GroupKey, VecDeque<diag::Rate>>,
+}
+
+impl TrafficHistory {
+    /// Adds this refresh's speeds, and forgets connections and processes that are gone.
+    fn record(&mut self, sockets: &[SocketEntry], proc_map: &InodeMap) {
+        let mut group_now: HashMap<GroupKey, diag::Rate> = HashMap::new();
+        let mut seen = HashSet::new();
+        for sock in sockets {
+            let Some(rate) = sock.traffic.and_then(|t| t.rate) else {
+                continue;
+            };
+            seen.insert(sock.inode);
+            push_capped(self.sockets.entry(sock.inode).or_default(), rate);
+            let total = group_now.entry(owner_key(proc_map, sock)).or_default();
+            total.down += rate.down;
+            total.up += rate.up;
+        }
+        self.sockets.retain(|inode, _| seen.contains(inode));
+        self.groups.retain(|key, _| group_now.contains_key(key));
+        for (key, rate) in group_now {
+            push_capped(self.groups.entry(key).or_default(), rate);
+        }
+    }
+}
+
+fn push_capped(samples: &mut VecDeque<diag::Rate>, rate: diag::Rate) {
+    if samples.len() == HISTORY_LEN {
+        samples.pop_front();
+    }
+    samples.push_back(rate);
+}
+
+/// How often to check for host names while lookups are out.
+const HOST_NAME_POLL: Duration = Duration::from_millis(250);
+
 /// How long the hidden-owners hint stays in the header after launch.
 const HIDDEN_OWNER_HINT_DURATION: Duration = Duration::from_secs(5);
 
@@ -1119,6 +1260,11 @@ fn event_loop(
     // Turns each refresh's TCP byte counters into speeds.
     let mut meter = diag::TrafficMeter::default();
     let (mut all_sockets, mut proc_map) = load_snapshot(&mut meter)?;
+    // Host name lookups, started only once host names are turned on (`r`, `--resolve`).
+    let mut resolver = view.resolve.then(resolve::Resolver::new);
+    fill_hosts(&mut all_sockets, resolver.as_mut());
+    // Recent speeds for the inspector's graph.
+    let mut history = TrafficHistory::default();
     let mut searching = false;
     let mut paused = false;
     let mut last_tick = Instant::now();
@@ -1136,6 +1282,8 @@ fn event_loop(
     // connections open and close. Measured over all sockets, so filtering doesn't change it.
     let names = |view: &ViewOptions| (!view.numeric).then(services::system);
     let mut addr_width = address_column_width_named(&all_sockets, names(&view));
+    // REMOTE's width with host names: also only grows, until host names are turned off.
+    let mut remote_width = addr_width;
     // For the brief hidden-owners hint and the inspector's explanation of `-` rows.
     let launched = Instant::now();
     let as_root = users::running_as_root();
@@ -1166,6 +1314,13 @@ fn event_loop(
             notice = None;
         }
         let highlighted = new_sockets.highlighted(Instant::now());
+        remote_width = if view.resolve {
+            remote_width
+                .max(addr_width)
+                .max(host_column_width(&all_sockets, names(&view)))
+        } else {
+            addr_width
+        };
         terminal.draw(|frame| {
             let selected = table_state.selected();
             let (selected_socket, selected_group) = if view.grouped {
@@ -1182,7 +1337,11 @@ fn event_loop(
                 paused,
                 filter_label: view.state_filter.label_for(view.proto_filter),
                 proto_label: view.proto_filter.label(),
-                sort_label: view.sort_mode.label(),
+                sort_label: if view.grouped {
+                    view.group_sort.label()
+                } else {
+                    view.sort_mode.label()
+                },
                 search_query: &view.search_query,
                 searching,
                 show_inspector,
@@ -1212,6 +1371,13 @@ fn event_loop(
                 services: names(&view),
                 show_help,
                 show_traffic: !view.hide_traffic,
+                history: match (selected_socket, selected_group) {
+                    (Some(sock), _) => history.sockets.get(&sock.inode),
+                    (None, Some(group)) => history.groups.get(&group.key()),
+                    _ => None,
+                },
+                history_span: interval * HISTORY_LEN as u32,
+                remote_width,
                 peer_path: selected_socket
                     .and_then(|sock| sock.unix.as_ref()?.peer)
                     .and_then(|peer| all_sockets.iter().find(|s| s.inode == peer))
@@ -1227,6 +1393,10 @@ fn event_loop(
         if let Some((_, set)) = &notice {
             timeout = timeout.min(NOTICE_DURATION.saturating_sub(set.elapsed()));
         }
+        // Check back soon for host names still being looked up.
+        if view.resolve && resolver.as_ref().is_some_and(resolve::Resolver::waiting) {
+            timeout = timeout.min(HOST_NAME_POLL);
+        }
 
         // Rows in the current view, for moving the cursor.
         let row_count = if view.grouped {
@@ -1240,6 +1410,22 @@ fn event_loop(
         } else {
             None
         };
+
+        // Show host names as their lookups come back.
+        if view.resolve
+            && let Some(resolver) = resolver.as_mut()
+            && resolver.collect()
+        {
+            fill_hosts(&mut all_sockets, Some(resolver));
+            rebuild_view(
+                &all_sockets,
+                &proc_map,
+                &view,
+                &mut visible_sockets,
+                &mut visible_groups,
+                &mut table_state,
+            );
+        }
 
         // The scroll wheel moves the selection; a left click selects the row under the pointer.
         // A click closes the help overlay instead of selecting the row underneath it.
@@ -1373,12 +1559,20 @@ fn event_loop(
                         view.sort_mode = view
                             .sort_mode
                             .sanitize(view.proto_filter == ProtoFilter::Unix);
+                        view.group_sort = view
+                            .group_sort
+                            .sanitize(view.proto_filter == ProtoFilter::Unix);
                         view_changed = true;
                     }
-                    // The process view is always sorted by socket count.
+                    // `s` sorts the socket view, or the process view in its own orders.
                     KeyCode::Char('s') if !view.grouped => {
                         view.sort_mode =
                             view.sort_mode.next(view.proto_filter == ProtoFilter::Unix);
+                        view_changed = true;
+                    }
+                    KeyCode::Char('s') => {
+                        view.group_sort =
+                            view.group_sort.next(view.proto_filter == ProtoFilter::Unix);
                         view_changed = true;
                     }
                     // `k` moves up and `j` moves down, as in vim and less.
@@ -1423,6 +1617,22 @@ fn event_loop(
                     KeyCode::Char('?') => show_help = true,
                     // `t` shows or hides live traffic, for a calmer table.
                     KeyCode::Char('t') => view.hide_traffic = !view.hide_traffic,
+                    // `r` turns host names for remote addresses on and off. Lookups go to the
+                    // DNS server, so they only start once asked for.
+                    KeyCode::Char('r') => {
+                        view.resolve = !view.resolve;
+                        if view.resolve {
+                            let resolver = resolver.get_or_insert_with(resolve::Resolver::new);
+                            fill_hosts(&mut all_sockets, Some(resolver));
+                            notice = Some((
+                                "host names on: remote addresses are looked up via DNS".to_string(),
+                                Instant::now(),
+                            ));
+                        } else {
+                            fill_hosts(&mut all_sockets, None);
+                        }
+                        view_changed = true;
+                    }
                     // `y` copies the address (or PID in the process view), `Y` the PID (or
                     // command line), through the terminal's clipboard support (OSC 52).
                     KeyCode::Char(c @ ('y' | 'Y')) => {
@@ -1476,6 +1686,8 @@ fn event_loop(
                     Ok((sockets, map)) => {
                         all_sockets = sockets;
                         proc_map = map;
+                        fill_hosts(&mut all_sockets, resolver.as_mut().filter(|_| view.resolve));
+                        history.record(&all_sockets, &proc_map);
                         refresh_error = None;
                         addr_width =
                             addr_width.max(address_column_width_named(&all_sockets, names(&view)));
@@ -1552,6 +1764,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         }
     }
 
@@ -2167,6 +2380,7 @@ mod tests {
                 rx_queue: 0,
                 unix: None,
                 traffic: None,
+                remote_host: None,
             },
             SocketEntry {
                 proto: "tcp",
@@ -2179,6 +2393,7 @@ mod tests {
                 rx_queue: 0,
                 unix: None,
                 traffic: None,
+                remote_host: None,
             },
         ];
 

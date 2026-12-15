@@ -7,6 +7,7 @@ _arguments \
   '(--group)--json[print one snapshot as JSON and exit]' \
   '(--json)--group[one row per process with its socket counts]' \
   '(-n --numeric)'{-n,--numeric}'[show port numbers instead of service names]' \
+  '(-r --resolve)'{-r,--resolve}'[show host names for remote addresses]' \
   '--proto[show only these sockets]:protocol:(all tcp udp raw unix)' \
   '--state[show only sockets in this state]:state:(all established connected listen close-wait time-wait unconn)' \
   '--search[show only sockets matching text]:text: ' \

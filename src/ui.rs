@@ -3,7 +3,7 @@
 //! Keeps drawing logic separate from `/proc` parsing and event handling so layout
 //! changes stay isolated in one place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -15,11 +15,11 @@ use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Table
 use crate::diag::{Rate, Traffic};
 use crate::groups::ProcessGroup;
 use crate::net_sockets::{
-    MIN_ADDR_WIDTH, SocketEntry, SocketKey, TcpState, UNIX_KIND_WIDTH, UnixInfo,
+    MIN_ADDR_WIDTH, SocketEntry, SocketKey, TcpState, UNIX_KIND_WIDTH, UnixInfo, display_ip,
     display_state_for_proto, format_socket_addr, socket_key,
 };
 use crate::proc_map::{InodeMap, owner_label, primary_owner};
-use crate::services::{ServiceNames, format_addr};
+use crate::services::{ServiceNames, format_addr, format_endpoint};
 use crate::users::format_user;
 
 /// Read-only view data passed into [`draw_ui`] on each frame.
@@ -77,8 +77,14 @@ pub struct UiSnapshot<'a> {
     pub show_help: bool,
     /// Shows the TRAFFIC column when it fits (`t` hides it).
     pub show_traffic: bool,
+    /// Width the REMOTE column would like: `addr_width`, or more for host names (`r`).
+    pub remote_width: usize,
     /// Path of the socket at the other end of the selected Unix socket, when it has one.
     pub peer_path: Option<&'a str>,
+    /// Recent speeds of the selected connection or process, oldest first, one per refresh.
+    pub history: Option<&'a VecDeque<Rate>>,
+    /// How far back a full history reaches, for the graph's label.
+    pub history_span: std::time::Duration,
 }
 
 /// Returns cell styling for a socket state, distinguishing UDP `UNCONN` from TCP states.
@@ -201,6 +207,17 @@ pub fn draw_ui(
 const MAX_LISTED_OWNERS: usize = 4;
 
 /// Formats a byte count from the kernel socket queues.
+/// `text` cut to `width` characters by dropping its start, marked with `…`: for host names,
+/// whose end (domain and port) says the most.
+fn keep_end(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len <= width || width == 0 {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(len - (width - 1)).collect();
+    format!("…{tail}")
+}
+
 /// Width of the TRAFFIC column: `↓1.2M ↑ 40K`.
 const TRAFFIC_WIDTH: u16 = 11;
 
@@ -254,6 +271,50 @@ fn format_total(bytes: f64) -> String {
     } else {
         format!("{value:.1} {unit}")
     }
+}
+
+/// One sample as a block character, scaled to `peak`: `▁` for nothing, up to `█` for the peak.
+fn spark(value: f64, peak: f64) -> char {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if value < 1.0 || peak < 1.0 {
+        return BARS[0];
+    }
+    let level = ((value / peak) * 7.0).ceil().clamp(1.0, 7.0) as usize;
+    BARS[level]
+}
+
+/// The inspector's graph: two lines of recent download and upload speed, each scaled to its own
+/// peak, newest on the right. Empty when nothing moved in that time.
+fn history_lines<'a>(history: &VecDeque<Rate>, span: std::time::Duration) -> Vec<Line<'a>> {
+    let peak = |pick: fn(&Rate) -> f64| history.iter().map(pick).fold(0.0, f64::max);
+    let (peak_down, peak_up) = (peak(|r| r.down), peak(|r| r.up));
+    if peak_down < 1.0 && peak_up < 1.0 {
+        return Vec::new();
+    }
+    let label = Style::default().fg(Color::Yellow);
+    let line = |title: &'static str, arrow: &'static str, pick: fn(&Rate) -> f64, peak: f64| {
+        let bars: String = history.iter().map(|r| spark(pick(r), peak)).collect();
+        Line::from(vec![
+            Span::styled(title, label),
+            Span::raw(format!("{arrow} ")),
+            Span::styled(bars, Style::default().fg(Color::Cyan)),
+            Span::raw(format!("  peak {}/s", format_total(peak))),
+        ])
+    };
+    let secs = span.as_secs();
+    let span_text = if secs >= 60 && secs.is_multiple_of(60) {
+        format!("last {} min", secs / 60)
+    } else {
+        format!("last {secs} s")
+    };
+    vec![
+        line("History: ", "↓", |r| r.down, peak_down),
+        line("         ", "↑", |r| r.up, peak_up),
+        Line::from(Span::styled(
+            format!("         {span_text}, newest on the right"),
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]
 }
 
 /// A round-trip time: `12.5 ms`, or `0.04 ms` on loopback where it is tiny.
@@ -425,6 +486,12 @@ fn inet_inspector_lines<'a>(snap: &UiSnapshot<'a>, sock: &SocketEntry) -> Vec<Li
         Line::from(vec![
             label("Remote:  "),
             Span::raw(endpoint(sock.remote_addr)),
+            Span::styled(
+                sock.remote_host
+                    .as_deref()
+                    .map_or(String::new(), |host| format!("  {host}")),
+                Style::default().fg(Color::Cyan),
+            ),
         ]),
         Line::from(vec![
             label("Queues:  "),
@@ -446,6 +513,12 @@ fn inet_inspector_lines<'a>(snap: &UiSnapshot<'a>, sock: &SocketEntry) -> Vec<Li
                     Span::raw(traffic_detail(&traffic)),
                 ])
             }),
+    )
+    .chain(
+        snap.history
+            .filter(|_| sock.state != TcpState::Listen)
+            .map(|h| history_lines(h, snap.history_span))
+            .unwrap_or_default(),
     )
     .collect()
 }
@@ -591,10 +664,17 @@ fn group_inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
             .remote_hosts
             .iter()
             .map(|(ip, n)| {
+                // The host name, when looked up (`r`).
+                let host = snap
+                    .sockets
+                    .iter()
+                    .find(|s| s.unix.is_none() && display_ip(s.remote_addr) == *ip)
+                    .and_then(|s| s.remote_host.clone())
+                    .unwrap_or_else(|| ip.to_string());
                 if *n > 1 {
-                    format!("{ip} ×{n}")
+                    format!("{host} ×{n}")
                 } else {
-                    ip.to_string()
+                    host
                 }
             })
             .collect();
@@ -602,6 +682,19 @@ fn group_inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
             label("Talking to: "),
             Span::raw(join_limited(hosts)),
         ]));
+    }
+    if let Some(rate) = group.rate.filter(|r| r.down >= 1.0 || r.up >= 1.0) {
+        lines.push(Line::from(vec![
+            label("Traffic: "),
+            Span::raw(format!(
+                "↓ {}/s  ↑ {}/s",
+                format_total(rate.down),
+                format_total(rate.up)
+            )),
+        ]));
+    }
+    if let Some(history) = snap.history {
+        lines.extend(history_lines(history, snap.history_span));
     }
     lines.push(Line::from(Span::styled(
         "Enter lists these sockets.",
@@ -667,7 +760,7 @@ fn header_fields(snap: &UiSnapshot<'_>) -> Vec<HeaderField> {
     ));
     // The process view is always sorted by socket count, so its sort label is never a choice.
     let (sort_label, sort_default) = match snap.groups {
-        Some(_) => ("SOCKETS", true),
+        Some(_) => (snap.sort_label, snap.sort_label == "SOCKETS"),
         None => (snap.sort_label, snap.sort_label == "DEFAULT"),
     };
     fields.push(setting(format!("sort: {sort_label}"), sort_default, 2));
@@ -807,6 +900,9 @@ const STATE_WIDTH: u16 = 13;
 const SHORT_STATE_WIDTH: u16 = 10;
 const PID_WIDTH: u16 = 9;
 const PROCESS_MIN_WIDTH: u16 = 12;
+/// Width of a full process name: Linux cuts them to 15 characters. Host names in REMOTE leave
+/// PROCESS at least this much.
+const PROCESS_NAME_WIDTH: u16 = 15;
 /// PROCESS column's minimum once every other column has been given up.
 const NARROW_PROCESS_MIN_WIDTH: u16 = 8;
 /// PROCESS column in the Unix view: a full 15-character name plus a `(+N)` shared count.
@@ -841,8 +937,10 @@ struct SocketLayout {
     columns: Vec<SocketColumn>,
     /// `true` when the STATE column is narrow and long state names are shortened.
     short_state: bool,
-    /// Width of each address column (TCP and UDP view).
+    /// Width of the LOCAL column, and of REMOTE when it shows no host names (TCP and UDP view).
     addr_width: u16,
+    /// Width of the REMOTE column: wider than LOCAL when host names need the room.
+    remote_width: u16,
     /// Width of the PROCESS column: its minimum in the TCP and UDP view, where it takes the
     /// remaining space, and its fixed width in the Unix view, where PATH takes the rest.
     process_width: u16,
@@ -857,7 +955,8 @@ impl SocketLayout {
             SocketColumn::Kind => UNIX_KIND_WIDTH as u16,
             SocketColumn::State if self.short_state => SHORT_STATE_WIDTH,
             SocketColumn::State => STATE_WIDTH,
-            SocketColumn::Local | SocketColumn::Remote => self.addr_width,
+            SocketColumn::Local => self.addr_width,
+            SocketColumn::Remote => self.remote_width,
             SocketColumn::Path => 0,
             SocketColumn::Traffic => TRAFFIC_WIDTH,
             SocketColumn::Pid => PID_WIDTH,
@@ -906,12 +1005,22 @@ impl SocketLayout {
 ///
 /// `wanted_addr` is the width that fits every address; the address columns get that much when
 /// there's room, and at least [`MIN_ADDR_WIDTH`] before another column is given up.
-fn socket_layout(table_width: u16, wanted_addr: usize, unix: bool, traffic: bool) -> SocketLayout {
+/// `wanted_remote` is the width REMOTE would like for host names (`wanted_addr` without them):
+/// it takes room the PROCESS column doesn't need, but never pushes out a column, so a long
+/// name is shortened instead.
+fn socket_layout(
+    table_width: u16,
+    wanted_addr: usize,
+    wanted_remote: usize,
+    unix: bool,
+    traffic: bool,
+) -> SocketLayout {
     use SocketColumn::*;
     let layout = |columns: &[SocketColumn], short_state, process_width| SocketLayout {
         columns: columns.to_vec(),
         short_state,
         addr_width: 0,
+        remote_width: 0,
         process_width,
     };
 
@@ -941,10 +1050,17 @@ fn socket_layout(table_width: u16, wanted_addr: usize, unix: bool, traffic: bool
     }
 
     let wanted = u16::try_from(wanted_addr).unwrap_or(u16::MAX);
+    let wanted_remote = u16::try_from(wanted_remote).unwrap_or(u16::MAX).max(wanted);
     let with_addresses = |mut l: SocketLayout, min: u16| {
-        let room_each = l.room(table_width) / 2;
+        let room = l.room(table_width);
+        let room_each = room / 2;
         (room_each >= min).then(|| {
             l.addr_width = wanted.min(room_each).max(min);
+            // REMOTE gets what LOCAL leaves, up to what its host names need, but leaves PROCESS
+            // room for a full process name (Linux cuts them to 15 characters).
+            let spare = (room - l.addr_width)
+                .saturating_sub(PROCESS_NAME_WIDTH.saturating_sub(l.process_width));
+            l.remote_width = wanted_remote.min(spare).max(l.addr_width);
             l
         })
     };
@@ -1001,6 +1117,7 @@ fn socket_layout(table_width: u16, wanted_addr: usize, unix: bool, traffic: bool
             .unwrap_or_else(|| {
                 let mut l = layout(&[Mark, State, Local, Remote, Process], true, 1);
                 l.addr_width = 1;
+                l.remote_width = 1;
                 l
             })
         })
@@ -1041,6 +1158,7 @@ fn render_socket_table(
     let layout = socket_layout(
         area.width,
         snap.addr_width,
+        snap.remote_width,
         snap.unix_view,
         snap.show_traffic,
     );
@@ -1074,9 +1192,15 @@ fn render_socket_table(
             SocketColumn::Local => {
                 Cell::from(format_addr(snap.services, sock.proto, sock.local_addr))
             }
-            SocketColumn::Remote => {
-                Cell::from(format_addr(snap.services, sock.proto, sock.remote_addr))
-            }
+            SocketColumn::Remote => match sock.remote_host.as_deref() {
+                // A host name keeps its end (the domain and port) when it is too long.
+                Some(host) => Cell::from(keep_end(
+                    &format_endpoint(snap.services, sock.proto, sock.remote_addr, Some(host)),
+                    usize::from(layout.remote_width),
+                ))
+                .style(Style::default().fg(Color::Cyan)),
+                None => Cell::from(format_addr(snap.services, sock.proto, sock.remote_addr)),
+            },
             // Unnamed sockets (most client ends) have no path.
             SocketColumn::Path => match sock.unix.as_ref().and_then(|u| u.path.as_deref()) {
                 Some(path) => Cell::from(path.to_string()),
@@ -1408,13 +1532,14 @@ const HELP: &[(&str, &str)] = &[
     ("/", "search as you type; Enter keeps it, Esc clears it"),
     ("f", "filter by state"),
     ("p", "protocol: all, TCP, UDP, raw, Unix"),
-    ("s", "sort"),
+    ("s", "sort (processes: by sockets, traffic, or name)"),
     (
         "P",
         "one row per process; Enter lists its sockets, Esc goes back",
     ),
     ("i", "details of the selected row"),
     ("n", "service names (:https) or port numbers (:443)"),
+    ("r", "host names for remote addresses (looked up via DNS)"),
     ("t", "show or hide live traffic"),
     ("", "Act"),
     ("y", "copy the address, Unix path, or (processes) PID"),
@@ -1532,6 +1657,7 @@ mod tests {
             rx_queue: 12,
             unix: None,
             traffic: None,
+            remote_host: None,
         };
 
         // Two processes share the socket, as after a fork.
@@ -1581,6 +1707,9 @@ mod tests {
             show_help: false,
             show_traffic: true,
             peer_path: None,
+            remote_width: MIN_ADDR_WIDTH,
+            history: None,
+            history_span: std::time::Duration::from_secs(60),
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
@@ -1657,6 +1786,9 @@ mod tests {
             show_help: false,
             show_traffic: true,
             peer_path: None,
+            remote_width: MIN_ADDR_WIDTH,
+            history: None,
+            history_span: std::time::Duration::from_secs(60),
         };
 
         let mut terminal = Terminal::new(TestBackend::new(200, 3)).unwrap();
@@ -1723,16 +1855,17 @@ mod tests {
     fn socket_table_gives_up_whole_columns_when_narrow() {
         use crate::net_sockets::MAX_ADDR_WIDTH;
         use SocketColumn::*;
-        let columns = |width, unix| socket_layout(width, MIN_ADDR_WIDTH, unix, false).columns;
+        let columns =
+            |width, unix| socket_layout(width, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, unix, false).columns;
 
         // Wide terminal: every column, and addresses as wide as they need.
-        assert_eq!(socket_layout(200, 30, false, false).addr_width, 30);
+        assert_eq!(socket_layout(200, 30, 30, false, false).addr_width, 30);
         assert_eq!(
-            socket_layout(200, MAX_ADDR_WIDTH, false, false).addr_width,
+            socket_layout(200, MAX_ADDR_WIDTH, MAX_ADDR_WIDTH, false, false).addr_width,
             MAX_ADDR_WIDTH as u16
         );
         // 120 columns leaves (120 - 52) / 2 = 34 per address column, still with every column.
-        let at_120 = socket_layout(120, MAX_ADDR_WIDTH, false, false);
+        let at_120 = socket_layout(120, MAX_ADDR_WIDTH, MAX_ADDR_WIDTH, false, false);
         assert_eq!(at_120.addr_width, 34);
         assert_eq!(
             at_120.columns,
@@ -1753,19 +1886,19 @@ mod tests {
             [Mark, State, Local, Remote, Pid, Process]
         );
         assert_eq!(columns(87, false), [Mark, State, Local, Remote, Process]);
-        assert!(!socket_layout(78, MIN_ADDR_WIDTH, false, false).short_state);
-        assert!(socket_layout(77, MIN_ADDR_WIDTH, false, false).short_state);
+        assert!(!socket_layout(78, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, false, false).short_state);
+        assert!(socket_layout(77, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, false, false).short_state);
 
         // 65 columns: the addresses get 19 each, enough for `192.168.2.102:44276`.
-        let at_65 = socket_layout(65, MIN_ADDR_WIDTH, false, false);
+        let at_65 = socket_layout(65, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, false, false);
         assert_eq!(at_65.addr_width, 19);
         assert_eq!(at_65.process_width, NARROW_PROCESS_MIN_WIDTH);
 
         // Unix view: PID goes first, then the long state names and the shared count.
         assert_eq!(columns(82, true), [Mark, Kind, State, Path, Pid, Process]);
         assert_eq!(columns(81, true), [Mark, Kind, State, Path, Process]);
-        assert!(!socket_layout(72, 0, true, false).short_state);
-        let narrow_unix = socket_layout(71, 0, true, false);
+        assert!(!socket_layout(72, 0, 0, true, false).short_state);
+        let narrow_unix = socket_layout(71, 0, 0, true, false);
         assert!(narrow_unix.short_state);
         assert_eq!(narrow_unix.process_width, NARROW_UNIX_PROCESS_WIDTH);
     }
@@ -1785,6 +1918,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         };
         let proc_map = HashMap::from([(
             7,
@@ -1824,6 +1958,9 @@ mod tests {
             show_help: false,
             show_traffic: true,
             peer_path: None,
+            remote_width: MIN_ADDR_WIDTH,
+            history: None,
+            history_span: std::time::Duration::from_secs(60),
         };
         let mut terminal = Terminal::new(TestBackend::new(65, 6)).unwrap();
         terminal
@@ -1864,6 +2001,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         };
         let proc_map = HashMap::new();
         let user_names = HashMap::new();
@@ -1895,6 +2033,9 @@ mod tests {
             show_help: false,
             show_traffic: true,
             peer_path: None,
+            remote_width: MIN_ADDR_WIDTH,
+            history: None,
+            history_span: std::time::Duration::from_secs(60),
         };
 
         let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
@@ -1955,6 +2096,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         };
         let sockets = [make(1000, 1), make(2000, 2)];
         let new = HashSet::from([socket_key(&sockets[1])]);
@@ -1988,6 +2130,9 @@ mod tests {
             show_help: false,
             show_traffic: true,
             peer_path: None,
+            remote_width: MIN_ADDR_WIDTH,
+            history: None,
+            history_span: std::time::Duration::from_secs(60),
         };
 
         let mut terminal = Terminal::new(TestBackend::new(100, 6)).unwrap();
@@ -2043,6 +2188,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         };
         let sockets = [
             make(5000, "140.82.113.26:443", TcpState::Established, 1),
@@ -2089,6 +2235,9 @@ mod tests {
             show_help: false,
             show_traffic: true,
             peer_path: None,
+            remote_width: MIN_ADDR_WIDTH,
+            history: None,
+            history_span: std::time::Duration::from_secs(60),
         };
 
         let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
@@ -2204,6 +2353,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         }];
         let proc_map: InodeMap = HashMap::new();
         let groups = group_by_process(&sockets, &proc_map);
@@ -2238,6 +2388,9 @@ mod tests {
                 show_help: false,
                 show_traffic: true,
                 peer_path: None,
+                remote_width: MIN_ADDR_WIDTH,
+                history: None,
+                history_span: std::time::Duration::from_secs(60),
             };
             let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
             terminal
@@ -2267,6 +2420,7 @@ mod tests {
             rx_queue: 0,
             unix: None,
             traffic: None,
+            remote_host: None,
         };
         let proc_map = HashMap::new();
         let user_names = HashMap::new();
@@ -2301,6 +2455,9 @@ mod tests {
                 show_help: false,
                 show_traffic: true,
                 peer_path: None,
+                remote_width: MIN_ADDR_WIDTH,
+                history: None,
+                history_span: std::time::Duration::from_secs(60),
             };
             let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
             let mut table_state = TableState::default();
@@ -2392,6 +2549,9 @@ mod tests {
                 show_help: false,
                 show_traffic: true,
                 peer_path: None,
+                remote_width: MIN_ADDR_WIDTH,
+                history: None,
+                history_span: std::time::Duration::from_secs(60),
             };
             let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
             let mut table_state = TableState::default();
@@ -2466,32 +2626,32 @@ mod tests {
     fn traffic_column_never_squeezes_addresses() {
         use SocketColumn::*;
         // Wide enough: TRAFFIC sits between the addresses and PID, addresses at full width.
-        let wide = socket_layout(124, MIN_ADDR_WIDTH, false, true);
+        let wide = socket_layout(124, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, false, true);
         assert_eq!(
             wide.columns,
             [Mark, Proto, State, Local, Remote, Traffic, Pid, Process]
         );
         assert_eq!(wide.addr_width, MIN_ADDR_WIDTH as u16);
         // Long IPv6 addresses need the room: TRAFFIC goes first, the addresses keep it.
-        let ipv6 = socket_layout(124, 39, false, true);
+        let ipv6 = socket_layout(124, 39, 39, false, true);
         assert!(!ipv6.columns.contains(&Traffic));
         assert_eq!(
             ipv6.addr_width,
-            socket_layout(124, 39, false, false).addr_width
+            socket_layout(124, 39, 39, false, false).addr_width
         );
         // Narrow: the same layouts as without traffic.
         assert_eq!(
-            socket_layout(90, MIN_ADDR_WIDTH, false, true).columns,
-            socket_layout(90, MIN_ADDR_WIDTH, false, false).columns
+            socket_layout(90, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, false, true).columns,
+            socket_layout(90, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, false, false).columns
         );
         // Hidden with `t`, and never in the Unix view.
         assert!(
-            !socket_layout(200, MIN_ADDR_WIDTH, false, false)
+            !socket_layout(200, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, false, false)
                 .columns
                 .contains(&Traffic)
         );
         assert!(
-            !socket_layout(200, MIN_ADDR_WIDTH, true, true)
+            !socket_layout(200, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, true, true)
                 .columns
                 .contains(&Traffic)
         );
@@ -2505,5 +2665,61 @@ mod tests {
             group_columns(72, false, false)
         );
         assert!(!group_columns(200, true, true).contains(&GroupColumn::Traffic));
+    }
+
+    #[test]
+    fn host_names_keep_their_end_and_graphs_scale_to_the_peak() {
+        assert_eq!(
+            keep_end("lb-140-82-112-25.github.com:https", 20),
+            "…25.github.com:https"
+        );
+        assert_eq!(keep_end("short.example:443", 20), "short.example:443");
+        assert_eq!(Span::raw(keep_end("x".repeat(50).as_str(), 22)).width(), 22);
+
+        assert_eq!(spark(0.0, 1000.0), '▁');
+        assert_eq!(spark(1000.0, 1000.0), '█');
+        assert_eq!(spark(10.0, 1000.0), '▂');
+        let history: VecDeque<Rate> = [0.0, 500.0, 1000.0]
+            .into_iter()
+            .map(|down| Rate { down, up: 0.0 })
+            .collect();
+        let lines = history_lines(&history, std::time::Duration::from_secs(60));
+        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        assert_eq!(text[0], "History: ↓ ▁▅█  peak 1000 B/s");
+        assert_eq!(text[1], "         ↑ ▁▁▁  peak 0 B/s");
+        assert!(text[2].contains("last 1 min"));
+        // Nothing moved: no graph at all.
+        let idle: VecDeque<Rate> = [Rate::default(); 3].into_iter().collect();
+        assert!(history_lines(&idle, std::time::Duration::from_secs(60)).is_empty());
+    }
+
+    #[test]
+    fn host_names_widen_remote_without_pushing_out_columns() {
+        use SocketColumn::*;
+        // 124 columns, IP addresses 22 wide, host names wanting 46: REMOTE grows into the
+        // spare room, LOCAL stays put, and TRAFFIC keeps its place.
+        let l = socket_layout(124, MIN_ADDR_WIDTH, 46, false, true);
+        assert!(l.columns.contains(&Traffic));
+        assert_eq!(l.addr_width, MIN_ADDR_WIDTH as u16);
+        assert!(
+            l.remote_width > l.addr_width && l.remote_width <= 46,
+            "{}",
+            l.remote_width
+        );
+        let used: u16 = l
+            .columns
+            .iter()
+            .filter(|c| **c != Process)
+            .map(|c| l.width(*c))
+            .sum();
+        assert!(124 - 4 - (l.columns.len() as u16 - 1) - used >= PROCESS_NAME_WIDTH);
+        // Without host names both address columns match.
+        let plain = socket_layout(124, MIN_ADDR_WIDTH, MIN_ADDR_WIDTH, false, true);
+        assert_eq!(plain.remote_width, plain.addr_width);
+        // Wide terminal: the whole name fits.
+        assert_eq!(
+            socket_layout(200, MIN_ADDR_WIDTH, 46, false, true).remote_width,
+            46
+        );
     }
 }

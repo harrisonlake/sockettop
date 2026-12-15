@@ -127,6 +127,21 @@ pub fn format_addr(names: Option<&ServiceNames>, proto: &str, addr: SocketAddr) 
     }
 }
 
+/// `addr` as [`format_addr`] shows it, with the IP replaced by `host` when one is known:
+/// `lb-140-82-112-25.github.com:https`.
+pub fn format_endpoint(
+    names: Option<&ServiceNames>,
+    proto: &str,
+    addr: SocketAddr,
+    host: Option<&str>,
+) -> String {
+    let text = format_addr(names, proto, addr);
+    match (host, text.rsplit_once(':')) {
+        (Some(host), Some((_, port))) => format!("{host}:{port}"),
+        _ => text,
+    }
+}
+
 fn strip_comment(line: &str) -> &str {
     line.split_once('#').map_or(line, |(before, _)| before)
 }
@@ -197,5 +212,28 @@ not-a-port        abc/tcp
         let names = ServiceNames::parse("", "", "");
         assert_eq!(names.name("tcp", 443), None);
         assert_eq!(names.ephemeral, Some(DEFAULT_EPHEMERAL));
+    }
+
+    #[test]
+    fn endpoints_show_host_names_with_the_port() {
+        let names = names();
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            format_endpoint(
+                Some(&names),
+                "tcp",
+                addr("140.82.112.25:443"),
+                Some("lb.github.com")
+            ),
+            "lb.github.com:https"
+        );
+        assert_eq!(
+            format_endpoint(None, "tcp6", addr("[2001:db8::1]:443"), Some("v6.example")),
+            "v6.example:443"
+        );
+        assert_eq!(
+            format_endpoint(None, "tcp", addr("140.82.112.25:443"), None),
+            "140.82.112.25:443"
+        );
     }
 }
