@@ -1,6 +1,6 @@
-#compdef socktop
-# zsh completion for socktop
-# Install: copy to a directory in $fpath, such as /usr/share/zsh/site-functions/_socktop.
+#compdef sockettop
+# zsh completion for sockettop
+# Install: copy to a directory in $fpath, such as /usr/share/zsh/site-functions/_sockettop.
 
 _arguments \
   '--once[print one plain-text snapshot and exit]' \

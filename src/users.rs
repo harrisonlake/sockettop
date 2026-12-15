@@ -50,7 +50,7 @@ fn effective_uid(status: &str) -> Option<u32> {
         .and_then(|uid| uid.parse().ok())
 }
 
-/// Returns `true` when `socktop` runs with root privileges (for example through `sudo`), in which
+/// Returns `true` when `sockettop` runs with root privileges (for example through `sudo`), in which
 /// case every process's owner is readable and there is no point suggesting `sudo`.
 pub fn running_as_root() -> bool {
     fs::read_to_string("/proc/self/status")
@@ -89,11 +89,11 @@ toor:x:0:0:duplicate root:/root:/bin/sh
 
     #[test]
     fn reads_effective_uid_from_proc_status() {
-        let status = "Name:\tsocktop\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
+        let status = "Name:\tsockettop\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n";
         // The second value (effective) counts, not the first (real).
         assert_eq!(effective_uid(status), Some(0));
         assert_eq!(effective_uid("Uid:\t1000\t1000\t1000\t1000\n"), Some(1000));
-        assert_eq!(effective_uid("Name:\tsocktop\n"), None);
+        assert_eq!(effective_uid("Name:\tsockettop\n"), None);
     }
 
     #[test]

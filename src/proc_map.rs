@@ -1,7 +1,7 @@
 //! Maps Linux socket inodes from `/proc/<pid>/fd` back to the processes that hold them.
 //!
 //! Kernel socket tables such as `/proc/net/tcp` list numeric socket inodes rather than PIDs.
-//! This module scans `/proc` to connect those inodes to running processes so `socktop` can show
+//! This module scans `/proc` to connect those inodes to running processes so `sockettop` can show
 //! which programs own each connection. One socket can have several owners: forking servers such
 //! as `nginx` or `sshd` share their listening socket with every worker.
 
@@ -53,7 +53,7 @@ pub fn owner_label(map: &InodeMap, inode: u64) -> Option<String> {
 
 /// Returns `true` when the socket's owner exists but could not be read: the socket has an inode
 /// (so some process holds it) yet no process was found for it. That happens for other users'
-/// processes when `socktop` runs without root.
+/// processes when `sockettop` runs without root.
 ///
 /// Kernel-held sockets such as `TIME-WAIT` report inode `0` and have no owner at all, so they are
 /// not counted: running with `sudo` would not reveal one.
@@ -212,8 +212,11 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("socktop_{label}_{}_{}", std::process::id(), nanos));
+        let dir = std::env::temp_dir().join(format!(
+            "sockettop_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
         fs::create_dir_all(&dir).expect("failed to create temp test directory");
         dir
     }

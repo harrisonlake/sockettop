@@ -1,4 +1,4 @@
-//! Entry point and terminal event loop for `socktop`.
+//! Entry point and terminal event loop for `sockettop`.
 //!
 //! Supports `--once` for plain stdout snapshots and an interactive `ratatui` +
 //! `crossterm` terminal view with filtering, sorting, scrolling, inspector toggle,
@@ -78,7 +78,7 @@ impl Default for CliConfig {
 
 /// Usage text printed by `--help` (stdout) and after invalid arguments (stderr).
 const USAGE: &str = "\
-usage: socktop [--once | --json] [--group] [--numeric] [--resolve]
+usage: sockettop [--once | --json] [--group] [--numeric] [--resolve]
                [--proto <p>] [--state <s>] [--search <text>] [-d <seconds>]
 
   --once              print one plain-text snapshot to stdout and exit
@@ -1279,7 +1279,7 @@ fn event_loop(
     let mut show_help = false;
     // Message from the most recent failed refresh; cleared by the next successful one.
     let mut refresh_error: Option<String> = None;
-    // Loaded once: local accounts rarely change while socktop is open.
+    // Loaded once: local accounts rarely change while sockettop is open.
     let user_names = users::load_user_names(Path::new("/etc/passwd"));
     // Table rows visible on screen, reported by each draw; the step size for `PgUp` / `PgDn`.
     let mut table_layout = TableLayout::default();
@@ -1750,7 +1750,7 @@ fn main() {
         return;
     }
     if cfg.version {
-        println!("socktop {}", env!("CARGO_PKG_VERSION"));
+        println!("sockettop {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
@@ -1795,7 +1795,7 @@ mod tests {
     #[test]
     fn parses_cli_flags_cleanly() {
         let args = vec![
-            "socktop".to_string(),
+            "sockettop".to_string(),
             "--once".to_string(),
             "--interval-ms".to_string(),
             "500".to_string(),
@@ -1862,14 +1862,14 @@ mod tests {
     #[test]
     fn parses_version_flag() {
         for flag in ["--version", "-V"] {
-            let cfg = parse_args(vec!["socktop".to_string(), flag.to_string()])
+            let cfg = parse_args(vec!["sockettop".to_string(), flag.to_string()])
                 .expect("version should parse successfully");
             assert!(cfg.version);
         }
     }
 
     fn args(list: &[&str]) -> Vec<String> {
-        std::iter::once("socktop")
+        std::iter::once("sockettop")
             .chain(list.iter().copied())
             .map(String::from)
             .collect()
@@ -2065,7 +2065,7 @@ mod tests {
 
     #[test]
     fn parses_json_flag() {
-        let cfg = parse_args(vec!["socktop".to_string(), "--json".to_string()])
+        let cfg = parse_args(vec!["sockettop".to_string(), "--json".to_string()])
             .expect("--json should parse");
         assert!(cfg.json);
         assert!(!cfg.once);
@@ -2076,16 +2076,16 @@ mod tests {
     fn help_flag_is_success_not_error() {
         // `--help` must not go through the error path (stderr, exit code 2).
         for flag in ["--help", "-h"] {
-            let args = vec!["socktop".to_string(), flag.to_string()];
+            let args = vec!["sockettop".to_string(), flag.to_string()];
             let cfg = parse_args(args).expect("help should parse successfully");
             assert!(cfg.help);
         }
 
         // Unknown arguments are still errors and include the usage text.
-        let err = parse_args(vec!["socktop".to_string(), "--bogus".to_string()])
+        let err = parse_args(vec!["sockettop".to_string(), "--bogus".to_string()])
             .expect_err("unknown flag should fail");
         assert!(err.contains("--bogus"));
-        assert!(err.contains("usage: socktop"));
+        assert!(err.contains("usage: sockettop"));
     }
 
     #[test]
@@ -2160,7 +2160,7 @@ mod tests {
     fn rejects_invalid_interval() {
         // Zero poll timeout is rejected so the event loop cannot busy-spin.
         let args = vec![
-            "socktop".to_string(),
+            "sockettop".to_string(),
             "--interval-ms".to_string(),
             "0".to_string(),
         ];
@@ -2573,22 +2573,25 @@ mod tests {
             .collect();
         assert!(flags.contains(&"--interval-ms"), "{flags:?}");
         // The man page escapes `-` as `\-`.
-        let man = include_str!("../docs/socktop.1").replace("\\-", "-");
+        let man = include_str!("../docs/sockettop.1").replace("\\-", "-");
         for (file, text) in [
-            ("socktop.bash", include_str!("../completions/socktop.bash")),
-            ("_socktop", include_str!("../completions/_socktop")),
-            ("socktop.1", man.as_str()),
+            (
+                "sockettop.bash",
+                include_str!("../completions/sockettop.bash"),
+            ),
+            ("_sockettop", include_str!("../completions/_sockettop")),
+            ("sockettop.1", man.as_str()),
         ] {
             for flag in &flags {
                 assert!(text.contains(flag), "{file} is missing {flag}");
             }
         }
         // fish names long options without the dashes: `-l interval-ms`.
-        let fish = include_str!("../completions/socktop.fish");
+        let fish = include_str!("../completions/sockettop.fish");
         for flag in &flags {
             assert!(
                 fish.contains(&format!("-l {}", &flag[2..])),
-                "socktop.fish is missing {flag}"
+                "sockettop.fish is missing {flag}"
             );
         }
     }
@@ -2653,7 +2656,7 @@ mod tests {
     #[test]
     fn unix_cli_flags_and_copy() {
         let args = |list: &[&str]| {
-            std::iter::once("socktop".to_string())
+            std::iter::once("sockettop".to_string())
                 .chain(list.iter().map(|s| s.to_string()))
                 .collect::<Vec<_>>()
         };
@@ -2688,7 +2691,7 @@ mod tests {
     #[test]
     fn raw_sockets_join_all_and_have_their_own_mode() {
         let data = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n   18: 00000000000000000000000000000000:003A 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 27708 2 0000000074f46192 0\n";
-        let path = std::env::temp_dir().join(format!("socktop-raw6-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sockettop-raw6-{}", std::process::id()));
         std::fs::write(&path, data).unwrap();
         let raw = parse_proc_net_raw6(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -2707,7 +2710,7 @@ mod tests {
         assert_eq!(shown(ProtoFilter::Raw, SocketFilter::Unconn), 1);
         assert_eq!(shown(ProtoFilter::Raw, SocketFilter::Listen), 0);
         assert!(
-            parse_args(["socktop", "--proto", "raw", "--state", "listen"].map(String::from))
+            parse_args(["sockettop", "--proto", "raw", "--state", "listen"].map(String::from))
                 .is_err()
         );
 
@@ -2720,7 +2723,7 @@ mod tests {
     fn delay_takes_seconds_like_top() {
         let parse = |a: &[&str]| {
             parse_args(
-                std::iter::once("socktop")
+                std::iter::once("sockettop")
                     .chain(a.iter().copied())
                     .map(String::from),
             )

@@ -1,5 +1,5 @@
 # Checks every push to master and every pull request: formatting, lints, and tests, on both
-# x86-64 and ARM64 Linux (socktop reads /proc, so it is tested on each architecture it ships for).
+# x86-64 and ARM64 Linux (sockettop reads /proc, so it is tested on each architecture it ships for).
 name: CI
 
 on:

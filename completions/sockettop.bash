@@ -1,8 +1,8 @@
-# bash completion for socktop
-# Install: copy to /usr/share/bash-completion/completions/socktop
-# (or ~/.local/share/bash-completion/completions/socktop).
+# bash completion for sockettop
+# Install: copy to /usr/share/bash-completion/completions/sockettop
+# (or ~/.local/share/bash-completion/completions/sockettop).
 
-_socktop() {
+_sockettop() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
@@ -25,4 +25,4 @@ _socktop() {
     mapfile -t COMPREPLY < <(compgen -W "--once --json --group --numeric --resolve --proto --state --search --delay --interval-ms --version --help -n -r -d -V -h" -- "$cur")
 }
 
-complete -F _socktop socktop
+complete -F _sockettop sockettop

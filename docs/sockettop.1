@@ -1,8 +1,8 @@
-.TH SOCKTOP 1 "2026-12-15" "socktop 0.8.0" "User Commands"
+.TH SOCKETTOP 1 "2026-12-15" "sockettop 0.8.0" "User Commands"
 .SH NAME
-socktop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the processes that own them
+sockettop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the processes that own them
 .SH SYNOPSIS
-.B socktop
+.B sockettop
 .RB [ \-\-once " | " \-\-json ]
 .RB [ \-\-group ]
 .RB [ \-\-numeric ]
@@ -16,13 +16,13 @@ socktop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the proc
 .RB [ \-d
 .IR seconds ]
 .br
-.B socktop
+.B sockettop
 .BR \-V " | " \-\-version
 .br
-.B socktop
+.B sockettop
 .BR \-h " | " \-\-help
 .SH DESCRIPTION
-.B socktop
+.B sockettop
 lists every TCP, UDP and raw socket on the machine, IPv4 and IPv6, with its state, local and
 remote address, and the process that owns it, refreshed live in the terminal.
 Ports are shown by their service names from
@@ -45,7 +45,7 @@ and needs no special permissions, but Linux only shows the owner of another user
 Those rows show
 .B \-
 as their owner; run
-.B socktop
+.B sockettop
 with
 .B sudo
 to see them.
@@ -77,7 +77,7 @@ With
 .B \-\-once
 and
 .BR \-\-json ,
-socktop waits up to two seconds for the answers.
+sockettop waits up to two seconds for the answers.
 .TP
 .BI \-\-proto " protocol"
 Show only
@@ -249,7 +249,7 @@ Invalid command-line arguments.
 Listening TCP sockets, once:
 .PP
 .RS
-.B socktop \-\-once \-\-proto tcp \-\-state listen
+.B sockettop \-\-once \-\-proto tcp \-\-state listen
 .RE
 .PP
 Each listening port and the program behind it, with
@@ -257,20 +257,20 @@ Each listening port and the program behind it, with
 .PP
 .RS
 .nf
-.B socktop \-\-json | jq \-r '.sockets[] | select(.state == \(dqLISTEN\(dq) | \(dq\e(.local.port)\et\e(.owners[0].name // \(dq\-\(dq)\(dq'
+.B sockettop \-\-json | jq \-r '.sockets[] | select(.state == \(dqLISTEN\(dq) | \(dq\e(.local.port)\et\e(.owners[0].name // \(dq\-\(dq)\(dq'
 .fi
 .RE
 .PP
 Start in the process view, narrowed to Firefox:
 .PP
 .RS
-.B socktop \-\-group \-\-search firefox
+.B sockettop \-\-group \-\-search firefox
 .RE
 .PP
 Listening Unix sockets and their paths:
 .PP
 .RS
-.B socktop \-\-once \-\-proto unix \-\-state listen
+.B sockettop \-\-once \-\-proto unix \-\-state listen
 .RE
 .SH SEE ALSO
 .BR ss (8),
@@ -280,4 +280,4 @@ Listening Unix sockets and their paths:
 .BR services (5),
 .BR unix (7)
 .PP
-https://github.com/harrisonlake/socktop
+https://github.com/harrisonlake/sockettop

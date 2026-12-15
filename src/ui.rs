@@ -1,4 +1,4 @@
-//! Terminal user interface rendering for `socktop` using `ratatui`.
+//! Terminal user interface rendering for `sockettop` using `ratatui`.
 //!
 //! Keeps drawing logic separate from `/proc` parsing and event handling so layout
 //! changes stay isolated in one place.
@@ -807,7 +807,7 @@ fn fit_header_fields(mut fields: Vec<HeaderField>, fixed: usize, width: usize) -
 
 fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
     let title = Span::styled(
-        " socktop ",
+        " SocketTop ",
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),

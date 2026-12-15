@@ -1,10 +1,12 @@
-# socktop
+# SocketTop
 
-[![CI](https://github.com/harrisonlake/socktop/actions/workflows/ci.yml/badge.svg)](https://github.com/harrisonlake/socktop/actions/workflows/ci.yml)
+[![CI](https://github.com/harrisonlake/sockettop/actions/workflows/ci.yml/badge.svg)](https://github.com/harrisonlake/sockettop/actions/workflows/ci.yml)
 
-A terminal-based network socket monitor for Linux built in Rust with `ratatui` and `crossterm`. `socktop` reads `/proc/net/{tcp,tcp6,udp,udp6}` and maps socket inodes to owning processes via `/proc/<pid>/fd`, offering an interactive terminal UI as well as one-shot snapshots as a plain-text table (`--once`) or JSON (`--json`).
+SocketTop is a terminal-based network socket monitor for Linux built in Rust with `ratatui` and `crossterm`. Its command, `sockettop`, reads `/proc/net/{tcp,tcp6,udp,udp6}` and maps socket inodes to owning processes via `/proc/<pid>/fd`, offering an interactive terminal UI as well as one-shot snapshots as a plain-text table (`--once`) or JSON (`--json`).
 
-<img width="1600" height="969" alt="socktop in a terminal: live TCP sockets with their state, addresses and owning process, and a details pane for the selected connection" src="docs/screenshot.webp" />
+<img width="1600" height="969" alt="SocketTop in a terminal: live TCP sockets with their state, addresses and owning process, and a details pane for the selected connection" src="docs/screenshot.webp" />
+
+> SocketTop was called **socktop** up to v0.8. The command is now `sockettop`; old links to `github.com/harrisonlake/socktop` still lead here.
 
 ## Features
 
@@ -12,7 +14,7 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **Fits Long IPv6 Addresses:** The `LOCAL` and `REMOTE` columns widen to fit the longest address (up to 47 characters, a full IPv6 address with port). In the TUI they only grow during a session, so the table does not jump sideways as connections come and go, and they never squeeze out the `PROCESS` column on narrower terminals.
 * **Live Filtering, Search & Sorting:** Cycle state filters (`f`), filter by protocol (`p`), search interactively (`/`) across process names, PIDs, IP addresses, exact ports, protocol, and state, and sort (`s`) by local port, remote port, PID, or traffic.
 * **Group by Process (`P`):** Switch to one row per process with its socket count, TCP/UDP split, listeners, established connections, and number of remote hosts, busiest first. The inspector shows the process's command, user, the addresses it listens on, and the hosts it talks to most. `Enter` lists just that process's sockets and `Esc` goes back. Sockets with no readable owner are grouped last as `(no owner)`. `--group` starts in this view, or prints it with `--once`.
-* **Filter Flags:** `--proto`, `--state`, and `--search` filter `--once` and `--json` output, and set where the interactive view starts (`socktop --search nginx` opens already filtered). Combinations that can never match, such as `--proto udp --state listen`, are refused with an explanation.
+* **Filter Flags:** `--proto`, `--state`, and `--search` filter `--once` and `--json` output, and set where the interactive view starts (`sockettop --search nginx` opens already filtered). Combinations that can never match, such as `--proto udp --state listen`, are refused with an explanation.
 * **New Connections Highlighted:** Connections opened since the previous refresh are marked with a green `●` and shown in bold for three seconds. Sockets already open at launch are not marked.
 * **Mouse Support:** The scroll wheel moves the selection three rows at a time, and clicking a row selects it. Hold `Shift` to select text with the mouse as usual.
 * **Honest About Hidden Owners:** Without root, Linux hides which process owns another user's socket. For five seconds after launch the header says how many owners are hidden (`12 owners hidden - run with sudo to see them`), and the inspector explains each `-` row: hidden by permissions, or a kernel-held socket such as `TIME-WAIT` that has no owner at all. `--json` reports the same count as `hidden_owners`.
@@ -23,7 +25,7 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **Unix Domain Sockets (`--proto unix`):** Press `p` until the header says `UNIX`, or start with `--proto unix`, to see the local sockets programs use to talk to each other (D-Bus, Wayland, PipeWire, Docker and the like) from `/proc/net/unix`. The table shows each socket's type (`stream`, `dgram`, `seqpacket`), state (`LISTEN`, `CONNECTED`, `UNCONN`), path, and owning process. Abstract names start with `@`; unnamed sockets, such as the client end of most connections, show `-`. Filters, search (by path), sorting (`s`: by path), the process view, the inspector, `--once`, and `--json` all work on them. They are a separate mode rather than part of `ALL` because a desktop typically has hundreds of them.
 * **Live Traffic (`t`):** Every TCP connection shows how fast it is downloading and uploading right now (`↓1.2M ↑ 40K`, per second), and the process view adds up each program's connections, so you can see at a glance what is using the network. Idle connections leave the column blank so busy ones stand out, and `s` can sort the busiest first. The inspector adds totals sent and received, round-trip time, and retransmits. The column is the first to go on a narrower terminal, so it never squeezes the addresses, and `t` hides it. The figures come from the kernel's socket diagnostics (the interface `ss` uses), which normal users can read for every socket; UDP has no such counters. `--json` includes each TCP connection's totals.
 * **Traffic History:** The inspector graphs the selected connection's or process's download and upload speed over the last minute (`▁▂▅█▃`), each scaled to its own peak, so you can tell a steady stream from bursts.
-* **Host Names (`r`, `--resolve`):** Shows who a connection is with, such as `lb-140-82-112-25.github.com:https` instead of `140.82.112.25:https`. Off by default, because each remote address is sent to your DNS server for a reverse lookup. Lookups run in the background so the table never waits, each address is looked up once, and long names keep their end (`…github.com:https`) so the domain stays readable. Search matches host names too, and the process view's "Talking to" list uses them. With `--once` and `--json`, socktop waits up to two seconds for the answers; `--json` adds a `host` field to each endpoint.
+* **Host Names (`r`, `--resolve`):** Shows who a connection is with, such as `lb-140-82-112-25.github.com:https` instead of `140.82.112.25:https`. Off by default, because each remote address is sent to your DNS server for a reverse lookup. Lookups run in the background so the table never waits, each address is looked up once, and long names keep their end (`…github.com:https`) so the domain stays readable. Search matches host names too, and the process view's "Talking to" list uses them. With `--once` and `--json`, sockettop waits up to two seconds for the answers; `--json` adds a `host` field to each endpoint.
 * **Process View Sorting:** `s` in the process view sorts by socket count, traffic (busiest program first), or name.
 * **Unix Peers:** For a connected Unix socket the inspector shows what is on the other end: its process and, when it is the listening side, its path. `--json` gives the peer's inode as `peer`.
 * **Service Names (`n`):** Ports are shown by their names from `/etc/services`, such as `140.82.112.25:https` or `127.0.0.53:domain`, read once at startup with no network lookups. Ports from the kernel's ephemeral range (the random local port of an outgoing connection) keep their numbers, since a name registered for such a port has nothing to do with the connection. Press `n` or start with `-n` / `--numeric` for plain port numbers. Search matches names too, so `/https` finds every connection to port 443, and the inspector shows both (`140.82.112.25:443 (https)`).
@@ -32,17 +34,17 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **Narrow Terminals:** Below about 96 columns the socket table gives up whole columns, least useful first (`PROTO`, then `PID`, then long state names), so full addresses with their ports stay readable instead of being cut off.
 * **Copy to Clipboard (`y` / `Y`):** `y` copies the selected socket's remote address (its local address for listening or unconnected sockets), `Y` its owner's PID. In the process view, `y` copies the PID and `Y` the full command line. It uses the terminal's own clipboard support (OSC 52), so it works over SSH with no extra tools; in tmux, enable it with `set -g set-clipboard on`.
 * **`NO_COLOR`:** Set the `NO_COLOR` environment variable to draw the interactive view without colour, following [no-color.org](https://no-color.org). The selected row is shown reversed instead.
-* **Man Page & Shell Completions:** `socktop(1)` and completions for bash, zsh, and fish come in every release archive.
+* **Man Page & Shell Completions:** `sockettop(1)` and completions for bash, zsh, and fish come in every release archive.
 * **Testability:** Pure UI snapshot rendering (`UiSnapshot`) and `ratatui::backend::TestBackend` tests verify layouts and inspector output without requiring a live terminal.
 
 ## Architecture
 
-`socktop` is organized into eleven focused modules:
+`sockettop` is organized into eleven focused modules:
 
 * **`src/main.rs`:** Parses CLI flags (`--once`, `--json`, the filter flags, `-d`/`--delay`, `--version`, `--help`), tracks newly opened connections, handles keyboard and mouse input, manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
 * **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6,raw,raw6,unix}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
 * **`src/proc_map.rs`:** Walks `/proc/<pid>/fd` to parse `socket:[<inode>]` symlinks and reads `/proc/<pid>/comm` and `/proc/<pid>/cmdline`, building an inode-to-owners lookup map (every `ProcessInfo` holding the socket, lowest PID first) while tolerating exiting or restricted processes.
-* **`src/users.rs`:** Detects whether `socktop` runs as root, and parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
+* **`src/users.rs`:** Detects whether `sockettop` runs as root, and parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
 * **`src/groups.rs`:** Groups sockets by owning process for the `P` view and `--once --group`: per-process counts, listening addresses, and remote hosts.
 * **`src/json.rs`:** Formats a snapshot as JSON for `--json`, written by hand (with full string escaping) to keep dependencies to a minimum.
 * **`src/diag.rs`:** Talks to the kernel's netlink socket diagnostics (`sock_diag`) for TCP byte counters, round-trip times and retransmits, and the peers of Unix sockets, and turns successive counters into speeds.
@@ -55,24 +57,24 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 
 ### Download
 
-Each [release](https://github.com/harrisonlake/socktop/releases/latest) has a static binary for **x86-64** and **ARM64** Linux (such as a Raspberry Pi or an ARM server), with no system libraries needed:
+Each [release](https://github.com/harrisonlake/sockettop/releases/latest) has a static binary for **x86-64** and **ARM64** Linux (such as a Raspberry Pi or an ARM server), with no system libraries needed:
 
 ```bash
 # Pick x86_64 or aarch64 to match `uname -m`
-tar -xzf socktop-<version>-x86_64-linux.tar.gz
-./socktop
+tar -xzf sockettop-<version>-x86_64-linux.tar.gz
+./sockettop
 ```
 
-Each archive has a `.sha256` file to check it with `sha256sum -c`. Or build from source with `cargo install --git https://github.com/harrisonlake/socktop`.
+Each archive has a `.sha256` file to check it with `sha256sum -c`. Or build from source with `cargo install --git https://github.com/harrisonlake/sockettop`.
 
-Each archive also has the man page and shell completions, from [`docs/socktop.1`](docs/socktop.1) and [`completions/`](completions):
+Each archive also has the man page and shell completions, from [`docs/sockettop.1`](docs/sockettop.1) and [`completions/`](completions):
 
 ```bash
-sudo install -Dm755 socktop /usr/local/bin/socktop
-sudo install -Dm644 socktop.1 /usr/local/share/man/man1/socktop.1
-sudo install -Dm644 completions/socktop.bash /usr/share/bash-completion/completions/socktop
-sudo install -Dm644 completions/_socktop /usr/share/zsh/site-functions/_socktop
-sudo install -Dm644 completions/socktop.fish /usr/share/fish/vendor_completions.d/socktop.fish
+sudo install -Dm755 sockettop /usr/local/bin/sockettop
+sudo install -Dm644 sockettop.1 /usr/local/share/man/man1/sockettop.1
+sudo install -Dm644 completions/sockettop.bash /usr/share/bash-completion/completions/sockettop
+sudo install -Dm644 completions/_sockettop /usr/share/zsh/site-functions/_sockettop
+sudo install -Dm644 completions/sockettop.fish /usr/share/fish/vendor_completions.d/sockettop.fish
 ```
 
 ### Build and Run
@@ -133,7 +135,7 @@ cargo run -- --version
 
 ```bash
 # Every listening TCP port and the program behind it
-socktop --json --proto tcp --state listen | jq -r '.sockets[] | "\(.local.port)\t\(.owners[0].name // "-")"'
+sockettop --json --proto tcp --state listen | jq -r '.sockets[] | "\(.local.port)\t\(.owners[0].name // "-")"'
 ```
 
 ### Format, Lint & Test
@@ -179,7 +181,7 @@ git push origin master v0.2.1
 | `Y` | Normal | Copy the owner's PID; in the process view, the full command line |
 | `Space` | Normal | Pause or resume `/proc` polling |
 | `Esc` | Normal | Clear active search query (when non-empty) |
-| `q` or `Ctrl+C` | Normal | Quit `socktop` and restore terminal state |
+| `q` or `Ctrl+C` | Normal | Quit `sockettop` and restore terminal state |
 | Scroll wheel | Any | Move the selection three rows up / down |
 | Left click | Any | Select the clicked row |
 | Type / `Backspace` | Search | Edit search query and update matching rows live |
@@ -188,8 +190,8 @@ git push origin master v0.2.1
 
 ## Permissions & Platform Notes
 
-* **Linux `/proc` Requirement:** `socktop` relies on Linux's `/proc/net/*` and `/proc/<pid>/fd` pseudo-filesystems and is intended for Linux systems.
-* **Unmapped Sockets & Process Visibility:** Sockets without an active owning process (such as `TIME-WAIT` sockets) or sockets belonging to processes owned by other users show `-` in the table, and the inspector says which of the two it is, unless `socktop` runs with sufficient privileges (for example via `sudo` or appropriate capabilities).
+* **Linux `/proc` Requirement:** `sockettop` relies on Linux's `/proc/net/*` and `/proc/<pid>/fd` pseudo-filesystems and is intended for Linux systems.
+* **Unmapped Sockets & Process Visibility:** Sockets without an active owning process (such as `TIME-WAIT` sockets) or sockets belonging to processes owned by other users show `-` in the table, and the inspector says which of the two it is, unless `sockettop` runs with sufficient privileges (for example via `sudo` or appropriate capabilities).
 
 ## Stability
 

@@ -699,7 +699,7 @@ mod tests {
 0000000000000000: 00000002 00000000 00000000 0005 02 777 /tmp/my socket\n\
 0000000000000000: 00000002 00000000 00000000 0001 04 778 /run/a\n\
 garbage line\n";
-        let path = std::env::temp_dir().join(format!("socktop-unix-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sockettop-unix-{}", std::process::id()));
         std::fs::write(&path, data).unwrap();
         let entries = parse_proc_net_unix(&path).unwrap();
         std::fs::remove_file(&path).unwrap();

@@ -1,7 +1,7 @@
 //! Formats a socket snapshot as JSON for `--json`.
 //!
 //! Written by hand rather than with `serde`: the format is small and fixed, and this keeps
-//! `socktop` at two dependencies. The output is one JSON object with a `sockets` array, one socket
+//! `sockettop` at two dependencies. The output is one JSON object with a `sockets` array, one socket
 //! per line, so it reads well in a terminal and pipes straight into tools such as `jq`:
 //!
 //! ```text
