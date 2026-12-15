@@ -1,4 +1,4 @@
-.TH SOCKETTOP 1 "2026-12-15" "sockettop 0.8.0" "User Commands"
+.TH SOCKETTOP 1 "2026-12-15" "sockettop 0.9.0" "User Commands"
 .SH NAME
 sockettop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the processes that own them
 .SH SYNOPSIS
@@ -49,6 +49,15 @@ as their owner; run
 with
 .B sudo
 to see them.
+.PP
+Process names, command lines, socket paths and user names can be chosen by any user.
+Control and text-direction characters in them are shown as visible escapes such as
+.B \ex1b
+or
+.BR \en ,
+in every view and in
+.BR \-\-json ,
+so they can't send commands to the terminal.
 .SH OPTIONS
 .TP
 .B \-\-once

@@ -345,6 +345,26 @@ fn parse_socket_line(
     })
 }
 
+/// The lines of a `/proc/net/*` file, read as bytes. Unix socket paths can hold any byte,
+/// including ones that aren't UTF-8; reading them as text would fail the whole file, so such
+/// bytes become `�` instead and only that one path shows it.
+fn lossy_lines<R: BufRead>(mut reader: R) -> impl Iterator<Item = io::Result<String>> {
+    let mut buf = Vec::new();
+    std::iter::from_fn(move || {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => None,
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                }
+                Some(Ok(String::from_utf8_lossy(&buf).into_owned()))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    })
+}
+
 /// Reads a `/proc/net/*` reader, skipping the header and malformed rows.
 fn parse_tcp_reader<R: BufRead>(
     reader: R,
@@ -353,7 +373,7 @@ fn parse_tcp_reader<R: BufRead>(
 ) -> io::Result<Vec<SocketEntry>> {
     let mut entries = Vec::new();
 
-    for (idx, line_res) in reader.lines().enumerate() {
+    for (idx, line_res) in lossy_lines(reader).enumerate() {
         let line = line_res?;
         // First line is always column headers (`sl local_address rem_address ...`).
         if idx == 0 {
@@ -477,7 +497,7 @@ pub fn parse_unix_line(line: &str) -> Result<SocketEntry, String> {
         rx_queue: 0,
         unix: Some(UnixInfo {
             kind,
-            path: path.map(str::to_string),
+            path: path.map(|p| crate::text::printable(p).into_owned()),
             peer: None,
         }),
         traffic: None,
@@ -490,7 +510,7 @@ pub fn parse_unix_line(line: &str) -> Result<SocketEntry, String> {
 pub fn parse_proc_net_unix(path: &Path) -> io::Result<Vec<SocketEntry>> {
     let reader = BufReader::new(File::open(path)?);
     let mut entries = Vec::new();
-    for (idx, line) in reader.lines().enumerate() {
+    for (idx, line) in lossy_lines(reader).enumerate() {
         let line = line?;
         if idx == 0 || line.trim().is_empty() {
             continue;
@@ -734,5 +754,32 @@ garbage line\n";
         assert!(entries.iter().all(|e| e.proto == "unix" && e.uid.is_none()));
         // Unix sockets don't widen the address columns.
         assert_eq!(address_column_width(&entries), MIN_ADDR_WIDTH);
+    }
+
+    #[test]
+    fn odd_bytes_in_a_unix_path_spoil_only_that_path() {
+        // Any user can bind a socket at a path that isn't UTF-8 or holds terminal commands.
+        let mut data = b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec();
+        data.extend_from_slice(
+            b"0000000000000000: 00000002 00000000 00010000 0001 01 501 /tmp/bad-\xff-name\n",
+        );
+        data.extend_from_slice(
+            b"0000000000000000: 00000002 00000000 00010000 0001 01 502 /tmp/ev\x1b[2Jil\n",
+        );
+        data.extend_from_slice(
+            b"0000000000000000: 00000002 00000000 00010000 0001 01 503 /run/fine\n",
+        );
+        let path = std::env::temp_dir().join(format!("sockettop-unix-bad-{}", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        let entries = parse_proc_net_unix(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let paths: Vec<_> = entries
+            .iter()
+            .map(|e| e.unix.as_ref().unwrap().path.clone().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            ["/tmp/bad-\u{fffd}-name", "/tmp/ev\\x1b[2Jil", "/run/fine"]
+        );
     }
 }

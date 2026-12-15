@@ -5,7 +5,6 @@
 //! address is looked up once per run, and its answer (or the lack of one) is cached.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -170,10 +169,16 @@ fn lookup(ip: IpAddr) -> Option<String> {
     if status != 0 {
         return None;
     }
-    // SAFETY: on success `getnameinfo` writes a NUL-terminated string into `host`.
-    let name = unsafe { CStr::from_ptr(host.as_ptr()) };
-    let name = name.to_string_lossy().trim_end_matches('.').to_string();
-    (!name.is_empty()).then_some(name)
+    // On success `host` holds a NUL-terminated name; read it without trusting that blindly.
+    let bytes: Vec<u8> = host
+        .iter()
+        .map(|&c| c as u8)
+        .take_while(|&b| b != 0)
+        .collect();
+    let name = String::from_utf8(bytes).ok()?;
+    let name = name.trim_end_matches('.');
+    // The answer comes from whoever runs that address's DNS: show only real host names.
+    crate::text::is_host_name(name).then(|| name.to_string())
 }
 
 #[cfg(test)]

@@ -25,7 +25,9 @@ fn parse_passwd(text: &str) -> HashMap<u32, String> {
             continue;
         };
         if let Ok(uid) = uid.parse::<u32>() {
-            names.entry(uid).or_insert_with(|| name.to_string());
+            names
+                .entry(uid)
+                .or_insert_with(|| crate::text::printable(name).into_owned());
         }
     }
     names

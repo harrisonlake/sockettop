@@ -4,6 +4,7 @@
 //! `crossterm` terminal view with filtering, sorting, scrolling, inspector toggle,
 //! and pause controls.
 
+mod app;
 mod clipboard;
 mod diag;
 mod groups;
@@ -12,6 +13,7 @@ mod net_sockets;
 mod proc_map;
 mod resolve;
 mod services;
+mod text;
 mod ui;
 mod users;
 
@@ -20,10 +22,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
-};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -32,6 +31,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
 
+use app::{App, KeyOutcome};
 use groups::{
     GroupKey, GroupSort, ProcessGroup, format_group_table, group_by_process, sort_groups,
 };
@@ -41,8 +41,7 @@ use net_sockets::{
     parse_proc_net_tcp, parse_proc_net_tcp6, parse_proc_net_udp, parse_proc_net_udp6,
     parse_proc_net_unix, socket_key,
 };
-use proc_map::{InodeMap, build_inode_map, count_hidden_owners, owner_label, primary_owner};
-use ui::{TableLayout, UiSnapshot, clicked_row, draw_ui};
+use proc_map::{InodeMap, build_inode_map, owner_label, primary_owner};
 
 /// Command-line configuration controlling output mode and refresh cadence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1254,464 +1253,36 @@ fn hidden_owner_hint(count: usize, since_launch: Duration, as_root: bool) -> Opt
     (count > 0 && !as_root && since_launch < HIDDEN_OWNER_HINT_DURATION).then_some(count)
 }
 
-/// Polls keyboard input and refreshes `/proc` socket snapshots on a fixed cadence.
+/// Runs the interactive view until `q`: draw, wait for input or the next refresh, react.
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     interval: Duration,
     // Starting filters from `--proto`, `--state`, and `--search`.
-    mut view: ViewOptions,
+    view: ViewOptions,
 ) -> io::Result<()> {
-    // The first load stays fatal: with no snapshot at all there is nothing useful to show.
-    // Turns each refresh's TCP byte counters into speeds.
-    let mut meter = diag::TrafficMeter::default();
-    let (mut all_sockets, mut proc_map) = load_snapshot(&mut meter)?;
-    // Host name lookups, started only once host names are turned on (`r`, `--resolve`).
-    let mut resolver = view.resolve.then(resolve::Resolver::new);
-    fill_hosts(&mut all_sockets, resolver.as_mut());
-    // Recent speeds for the inspector's graph.
-    let mut history = TrafficHistory::default();
-    let mut searching = false;
-    let mut paused = false;
-    let mut last_tick = Instant::now();
-    let mut table_state = TableState::default();
-    let mut show_inspector = false;
-    // The `?` key list, drawn over the table; any key closes it.
-    let mut show_help = false;
-    // Message from the most recent failed refresh; cleared by the next successful one.
-    let mut refresh_error: Option<String> = None;
-    // Loaded once: local accounts rarely change while sockettop is open.
-    let user_names = users::load_user_names(Path::new("/etc/passwd"));
-    // Table rows visible on screen, reported by each draw; the step size for `PgUp` / `PgDn`.
-    let mut table_layout = TableLayout::default();
-    // Address column width: only ever grows, so columns don't jump sideways each refresh as
-    // connections open and close. Measured over all sockets, so filtering doesn't change it.
-    let names = |view: &ViewOptions| (!view.numeric).then(services::system);
-    let mut addr_width = address_column_width_named(&all_sockets, names(&view));
-    // REMOTE's width with host names: also only grows, until host names are turned off.
-    let mut remote_width = addr_width;
-    // For the brief hidden-owners hint and the inspector's explanation of `-` rows.
-    let launched = Instant::now();
-    let as_root = users::running_as_root();
-    let mut new_sockets = NewSockets::new(&all_sockets);
-    let no_color = no_color_requested();
-    // Header message after `y` / `Y`, with when it was set; cleared after `NOTICE_DURATION`.
-    let mut notice: Option<(String, Instant)> = None;
-
-    let mut visible_sockets = Vec::new();
-    // One row per process in the `P` view; empty in the socket view.
-    let mut visible_groups: Vec<ProcessGroup> = Vec::new();
-    // Header label for the process the socket list is narrowed to after `Enter`.
-    let mut owner_label: Option<String> = None;
-    rebuild_view(
-        &all_sockets,
-        &proc_map,
-        &view,
-        &mut visible_sockets,
-        &mut visible_groups,
-        &mut table_state,
-    );
-
+    let mut app = App::new(interval, view)?;
     loop {
-        if notice
-            .as_ref()
-            .is_some_and(|(_, set)| set.elapsed() >= NOTICE_DURATION)
-        {
-            notice = None;
-        }
-        let highlighted = new_sockets.highlighted(Instant::now());
-        remote_width = if view.resolve {
-            remote_width
-                .max(addr_width)
-                .max(host_column_width(&all_sockets, names(&view)))
-        } else {
-            addr_width
-        };
-        terminal.draw(|frame| {
-            let selected = table_state.selected();
-            let (selected_socket, selected_group) = if view.grouped {
-                (None, selected.and_then(|idx| visible_groups.get(idx)))
-            } else {
-                (selected.and_then(|idx| visible_sockets.get(idx)), None)
-            };
-
-            let snap = UiSnapshot {
-                sockets: &visible_sockets,
-                proc_map: &proc_map,
-                user_names: &user_names,
-                interval_ms: interval.as_millis() as u64,
-                paused,
-                filter_label: view.state_filter.label_for(view.proto_filter),
-                proto_label: view.proto_filter.label(),
-                sort_label: if view.grouped {
-                    view.group_sort.label()
-                } else {
-                    view.sort_mode.label()
-                },
-                search_query: &view.search_query,
-                searching,
-                show_inspector,
-                selected_socket,
-                refresh_error: refresh_error.as_deref(),
-                addr_width,
-                // Counted over every TCP and UDP socket, not just the filtered rows.
-                hidden_owner_hint: hidden_owner_hint(
-                    count_hidden_owners(
-                        &proc_map,
-                        all_sockets
-                            .iter()
-                            .filter(|s| s.unix.is_none())
-                            .map(|s| s.inode),
-                    ),
-                    launched.elapsed(),
-                    as_root,
-                ),
-                as_root,
-                new_sockets: &highlighted,
-                groups: view.grouped.then_some(visible_groups.as_slice()),
-                selected_group,
-                owner_filter: owner_label.as_deref(),
-                no_color,
-                notice: notice.as_ref().map(|(text, _)| text.as_str()),
-                unix_view: view.proto_filter == ProtoFilter::Unix,
-                services: names(&view),
-                show_help,
-                show_traffic: !view.hide_traffic,
-                history: match (selected_socket, selected_group) {
-                    (Some(sock), _) => history.sockets.get(&sock.inode),
-                    (None, Some(group)) => history.groups.get(&group.key()),
-                    _ => None,
-                },
-                history_span: interval * HISTORY_LEN as u32,
-                remote_width,
-                peer_path: selected_socket
-                    .and_then(|sock| sock.unix.as_ref()?.peer)
-                    .and_then(|peer| all_sockets.iter().find(|s| s.inode == peer))
-                    .and_then(|peer| peer.unix.as_ref()?.path.as_deref()),
-            };
-            table_layout = draw_ui(frame, &snap, &mut table_state);
-        })?;
-
-        // Poll only for the remaining time until the next scheduled refresh tick.
-        let elapsed = last_tick.elapsed();
-        let mut timeout = interval.saturating_sub(elapsed);
-        // Wake up in time to take a notice down, even with a long refresh interval.
-        if let Some((_, set)) = &notice {
-            timeout = timeout.min(NOTICE_DURATION.saturating_sub(set.elapsed()));
-        }
-        // Check back soon for host names still being looked up.
-        if view.resolve && resolver.as_ref().is_some_and(resolve::Resolver::waiting) {
-            timeout = timeout.min(HOST_NAME_POLL);
-        }
-
-        // Rows in the current view, for moving the cursor.
-        let row_count = if view.grouped {
-            visible_groups.len()
-        } else {
-            visible_sockets.len()
-        };
-
-        let event = if event::poll(timeout)? {
+        terminal.draw(|frame| app.draw(frame))?;
+        let event = if event::poll(app.poll_timeout())? {
             Some(event::read()?)
         } else {
             None
         };
-
-        // Show host names as their lookups come back.
-        if view.resolve
-            && let Some(resolver) = resolver.as_mut()
-            && resolver.collect()
-        {
-            fill_hosts(&mut all_sockets, Some(resolver));
-            rebuild_view(
-                &all_sockets,
-                &proc_map,
-                &view,
-                &mut visible_sockets,
-                &mut visible_groups,
-                &mut table_state,
-            );
+        app.collect_host_names();
+        match event {
+            Some(Event::Mouse(mouse)) => app.handle_mouse(mouse),
+            Some(Event::Key(key)) if key.kind == KeyEventKind::Press => match app.handle_key(key) {
+                KeyOutcome::Continue => {}
+                KeyOutcome::Quit => return Ok(()),
+                KeyOutcome::WriteToTerminal(bytes) => {
+                    let backend = terminal.backend_mut();
+                    backend.write_all(bytes.as_bytes())?;
+                    backend.flush()?;
+                }
+            },
+            _ => {}
         }
-
-        // The scroll wheel moves the selection; a left click selects the row under the pointer.
-        // A click closes the help overlay instead of selecting the row underneath it.
-        if show_help
-            && let Some(Event::Mouse(mouse)) = event
-            && let MouseEventKind::Down(_) = mouse.kind
-        {
-            show_help = false;
-        } else if let Some(Event::Mouse(mouse)) = event
-            && !show_help
-        {
-            match mouse.kind {
-                MouseEventKind::ScrollDown => {
-                    move_selection(&mut table_state, row_count, MOUSE_SCROLL_ROWS);
-                }
-                MouseEventKind::ScrollUp => {
-                    move_selection(&mut table_state, row_count, -MOUSE_SCROLL_ROWS);
-                }
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if let Some(index) = clicked_row(
-                        table_layout.area,
-                        table_state.offset(),
-                        row_count,
-                        mouse.column,
-                        mouse.row,
-                    ) {
-                        table_state.select(Some(index));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(Event::Key(key)) = event
-            && key.kind == KeyEventKind::Press
-        {
-            // Set by any key that changes filters, search, or sort so rows are rebuilt once below.
-            let mut view_changed = false;
-            // Where the cursor goes after switching between the socket and process views.
-            let mut reselect: Option<Reselect> = None;
-
-            if show_help {
-                // Any key closes the help overlay, and does nothing else.
-                show_help = false;
-            } else if searching {
-                // Route keystrokes to search input editing while `/` search mode is active.
-                match key.code {
-                    KeyCode::Esc => {
-                        view.search_query.clear();
-                        searching = false;
-                        view_changed = true;
-                    }
-                    KeyCode::Enter => {
-                        searching = false;
-                    }
-                    KeyCode::Backspace => {
-                        view.search_query.pop();
-                        view_changed = true;
-                    }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        view.search_query.push(c);
-                        view_changed = true;
-                    }
-                    _ => {}
-                }
-            } else {
-                // Handle global navigation, filter, sort, inspector, and quit commands.
-                match key.code {
-                    KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(());
-                    }
-                    KeyCode::Char('/') => {
-                        searching = true;
-                    }
-                    KeyCode::Esc if !view.search_query.is_empty() => {
-                        view.search_query.clear();
-                        view_changed = true;
-                    }
-                    // After `Enter` on a process, `Esc` goes back to all sockets.
-                    KeyCode::Esc if view.owner_filter.is_some() => {
-                        view.owner_filter = None;
-                        owner_label = None;
-                        view_changed = true;
-                    }
-                    // `P` switches between one row per socket and one row per process.
-                    KeyCode::Char('P') => {
-                        if view.grouped {
-                            let key = table_state
-                                .selected()
-                                .and_then(|idx| visible_groups.get(idx))
-                                .map(ProcessGroup::key);
-                            view.grouped = false;
-                            reselect = Some(key.map_or(Reselect::First, Reselect::FirstOwnedBy));
-                        } else {
-                            // Open the process view on the selected socket's process.
-                            let key = table_state
-                                .selected()
-                                .and_then(|idx| visible_sockets.get(idx))
-                                .map(|entry| owner_key(&proc_map, entry));
-                            view.grouped = true;
-                            view.owner_filter = None;
-                            owner_label = None;
-                            reselect = key.map(Reselect::Group);
-                        }
-                        table_state.select(None);
-                        view_changed = true;
-                    }
-                    // `Enter` on a process lists just its sockets.
-                    KeyCode::Enter if view.grouped => {
-                        if let Some(group) = table_state
-                            .selected()
-                            .and_then(|idx| visible_groups.get(idx))
-                        {
-                            view.owner_filter = Some(group.key());
-                            owner_label = Some(owner_filter_label(group));
-                            view.grouped = false;
-                            reselect = Some(Reselect::First);
-                            table_state.select(None);
-                            view_changed = true;
-                        }
-                    }
-                    KeyCode::Char(' ') => paused = !paused,
-                    KeyCode::Char('f') => {
-                        view.state_filter = view.state_filter.next_for_proto(view.proto_filter);
-                        view_changed = true;
-                    }
-                    KeyCode::Char('p') => {
-                        view.proto_filter = view.proto_filter.next();
-                        view.state_filter = view.state_filter.sanitize_for_proto(view.proto_filter);
-                        view.sort_mode = view
-                            .sort_mode
-                            .sanitize(view.proto_filter == ProtoFilter::Unix);
-                        view.group_sort = view
-                            .group_sort
-                            .sanitize(view.proto_filter == ProtoFilter::Unix);
-                        view_changed = true;
-                    }
-                    // `s` sorts the socket view, or the process view in its own orders.
-                    KeyCode::Char('s') if !view.grouped => {
-                        view.sort_mode =
-                            view.sort_mode.next(view.proto_filter == ProtoFilter::Unix);
-                        view_changed = true;
-                    }
-                    KeyCode::Char('s') => {
-                        view.group_sort =
-                            view.group_sort.next(view.proto_filter == ProtoFilter::Unix);
-                        view_changed = true;
-                    }
-                    // `k` moves up and `j` moves down, as in vim and less.
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        move_selection(&mut table_state, row_count, -1);
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        move_selection(&mut table_state, row_count, 1);
-                    }
-                    KeyCode::PageUp => {
-                        move_selection(
-                            &mut table_state,
-                            row_count,
-                            -(table_layout.page_rows as isize),
-                        );
-                    }
-                    KeyCode::PageDown => {
-                        move_selection(
-                            &mut table_state,
-                            row_count,
-                            table_layout.page_rows as isize,
-                        );
-                    }
-                    // Jump by the full row count; `move_selection` clamps to the first or last row.
-                    KeyCode::Home | KeyCode::Char('g') => {
-                        let len = row_count;
-                        move_selection(&mut table_state, len, -(len as isize));
-                    }
-                    KeyCode::End | KeyCode::Char('G') => {
-                        let len = row_count;
-                        move_selection(&mut table_state, len, len as isize);
-                    }
-                    KeyCode::Char('i') => {
-                        show_inspector = !show_inspector;
-                    }
-                    // `n` switches between service names (`:https`) and port numbers (`:443`).
-                    KeyCode::Char('n') => {
-                        view.numeric = !view.numeric;
-                        addr_width =
-                            addr_width.max(address_column_width_named(&all_sockets, names(&view)));
-                    }
-                    KeyCode::Char('?') => show_help = true,
-                    // `t` shows or hides live traffic, for a calmer table.
-                    KeyCode::Char('t') => view.hide_traffic = !view.hide_traffic,
-                    // `r` turns host names for remote addresses on and off. Lookups go to the
-                    // DNS server, so they only start once asked for.
-                    KeyCode::Char('r') => {
-                        view.resolve = !view.resolve;
-                        if view.resolve {
-                            let resolver = resolver.get_or_insert_with(resolve::Resolver::new);
-                            fill_hosts(&mut all_sockets, Some(resolver));
-                            notice = Some((
-                                "host names on: remote addresses are looked up via DNS".to_string(),
-                                Instant::now(),
-                            ));
-                        } else {
-                            fill_hosts(&mut all_sockets, None);
-                        }
-                        view_changed = true;
-                    }
-                    // `y` copies the address (or PID in the process view), `Y` the PID (or
-                    // command line), through the terminal's clipboard support (OSC 52).
-                    KeyCode::Char(c @ ('y' | 'Y')) => {
-                        let selected = table_state.selected();
-                        let (socket, group) = if view.grouped {
-                            (None, selected.and_then(|idx| visible_groups.get(idx)))
-                        } else {
-                            (selected.and_then(|idx| visible_sockets.get(idx)), None)
-                        };
-                        let message = match copy_target(c == 'Y', socket, group, &proc_map) {
-                            Ok((text, message)) => {
-                                let backend = terminal.backend_mut();
-                                backend.write_all(clipboard::osc52(&text).as_bytes())?;
-                                backend.flush()?;
-                                message
-                            }
-                            Err(reason) => reason.to_string(),
-                        };
-                        notice = Some((message, Instant::now()));
-                    }
-                    _ => {}
-                }
-            }
-
-            if view_changed {
-                rebuild_view(
-                    &all_sockets,
-                    &proc_map,
-                    &view,
-                    &mut visible_sockets,
-                    &mut visible_groups,
-                    &mut table_state,
-                );
-                if let Some(reselect) = reselect {
-                    apply_reselect(
-                        reselect,
-                        &mut table_state,
-                        &visible_sockets,
-                        &visible_groups,
-                        &proc_map,
-                    );
-                }
-            }
-        }
-
-        if last_tick.elapsed() >= interval {
-            // Reset `last_tick` every interval even while paused so unpausing starts a fresh period.
-            last_tick = Instant::now();
-            if !paused {
-                match load_snapshot(&mut meter) {
-                    Ok((sockets, map)) => {
-                        all_sockets = sockets;
-                        proc_map = map;
-                        fill_hosts(&mut all_sockets, resolver.as_mut().filter(|_| view.resolve));
-                        history.record(&all_sockets, &proc_map);
-                        refresh_error = None;
-                        addr_width =
-                            addr_width.max(address_column_width_named(&all_sockets, names(&view)));
-                        new_sockets.update(&all_sockets, Instant::now());
-                        rebuild_view(
-                            &all_sockets,
-                            &proc_map,
-                            &view,
-                            &mut visible_sockets,
-                            &mut visible_groups,
-                            &mut table_state,
-                        );
-                    }
-                    // Keep showing the last good snapshot and report the failure in the header;
-                    // a transient `/proc` error should not end the session.
-                    Err(err) => refresh_error = Some(err.to_string()),
-                }
-            }
-        }
+        app.tick();
     }
 }
 

@@ -83,14 +83,16 @@ fn parse_socket_inode_link(target: &str) -> Option<u64> {
 ///
 /// Falls back to `"<unknown>"` when the file cannot be read or is empty.
 fn read_process_name(pid_dir: &Path) -> String {
-    match fs::read_to_string(pid_dir.join("comm")) {
+    // Read as bytes: a process can give itself a name that isn't UTF-8.
+    match fs::read(pid_dir.join("comm")) {
         Ok(comm) => {
-            // Strip trailing newline/whitespace emitted by the kernel `comm` pseudo-file.
-            let trimmed = comm.trim();
-            if trimmed.is_empty() {
+            let comm = String::from_utf8_lossy(&comm);
+            // Strip the trailing newline the kernel adds.
+            let trimmed = comm.trim_end_matches('\n');
+            if trimmed.trim().is_empty() {
                 "<unknown>".to_string()
             } else {
-                trimmed.to_string()
+                crate::text::printable(trimmed).into_owned()
             }
         }
         // Unreadable or vanished `comm` files fall back rather than failing the scan.
@@ -106,7 +108,7 @@ fn parse_cmdline(raw: &[u8]) -> Option<String> {
     let args: Vec<String> = raw
         .split(|&b| b == 0)
         .filter(|arg| !arg.is_empty())
-        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .map(|arg| crate::text::printable(&String::from_utf8_lossy(arg)).into_owned())
         .collect();
     if args.is_empty() {
         None
@@ -203,6 +205,15 @@ pub fn build_inode_map() -> io::Result<InodeMap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_lines_show_terminal_commands_as_text() {
+        assert_eq!(
+            parse_cmdline(b"sleep\0ev\x1b]0;owned\x07il\0").as_deref(),
+            Some("sleep ev\\x1b]0;owned\\x07il")
+        );
+        assert_eq!(parse_cmdline(b"bad\xff\0").as_deref(), Some("bad\u{fffd}"));
+    }
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -24,8 +24,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      # Warnings fail the build, so the code stays as clean as it is today.
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      # Warnings fail the build, so the code stays as clean as it is today; the extra lint
+      # catches anything newer than `rust-version` in Cargo.toml.
+      - run: cargo clippy --all-targets --locked -- -D warnings -W clippy::incompatible_msrv
 
   test:
     name: Test (${{ matrix.arch }})
@@ -45,3 +46,13 @@ jobs:
       - run: cargo test --locked
       # A smoke test against the runner's real /proc: the snapshot must be valid JSON.
       - run: cargo run --locked -- --json | jq -e '.sockets | type == "array"'
+
+  msrv:
+    name: Minimum Rust (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Must match `rust-version` in Cargo.toml: the oldest Rust SocketTop promises to build with.
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked

@@ -39,11 +39,13 @@ SocketTop is a terminal-based network socket monitor for Linux built in Rust wit
 
 ## Architecture
 
-`sockettop` is organized into eleven focused modules:
+`sockettop` is organized into thirteen focused modules:
 
-* **`src/main.rs`:** Parses CLI flags (`--once`, `--json`, the filter flags, `-d`/`--delay`, `--version`, `--help`), tracks newly opened connections, handles keyboard and mouse input, manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
+* **`src/main.rs`:** Parses CLI flags (`--once`, `--json`, the filter flags, `-d`/`--delay`, `--version`, `--help`), filters, sorts and searches the snapshot, prints `--once` output, and runs the terminal: raw mode, the alternate screen, and restoring it even after a panic.
+* **`src/app.rs`:** The interactive view's state, and what each key, mouse click and refresh does to it; the event loop in `main.rs` only draws, waits for input and passes it on.
 * **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6,raw,raw6,unix}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
 * **`src/proc_map.rs`:** Walks `/proc/<pid>/fd` to parse `socket:[<inode>]` symlinks and reads `/proc/<pid>/comm` and `/proc/<pid>/cmdline`, building an inode-to-owners lookup map (every `ProcessInfo` holding the socket, lowest PID first) while tolerating exiting or restricted processes.
+* **`src/text.rs`:** Shows control and text-direction characters in process names, command lines, socket paths and user names as visible escapes (`\x1b`), so text chosen by another user can't send commands to your terminal, and accepts only real host names from DNS.
 * **`src/users.rs`:** Detects whether `sockettop` runs as root, and parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
 * **`src/groups.rs`:** Groups sockets by owning process for the `P` view and `--once --group`: per-process counts, listening addresses, and remote hosts.
 * **`src/json.rs`:** Formats a snapshot as JSON for `--json`, written by hand (with full string escaping) to keep dependencies to a minimum.
@@ -65,7 +67,7 @@ tar -xzf sockettop-<version>-x86_64-linux.tar.gz
 ./sockettop
 ```
 
-Each archive has a `.sha256` file to check it with `sha256sum -c`. Or build from source with `cargo install --git https://github.com/harrisonlake/sockettop`.
+Each archive has a `.sha256` file to check it with `sha256sum -c`. Or build from source with `cargo install --git https://github.com/harrisonlake/sockettop` (Rust 1.88 or newer).
 
 Each archive also has the man page and shell completions, from [`docs/sockettop.1`](docs/sockettop.1) and [`completions/`](completions):
 
@@ -121,6 +123,7 @@ cargo run -- --version
 * `version` is the format's version, currently `1`. It goes up only for a change that could break a script (a field renamed, removed, or given another meaning); new fields can appear without it changing, so ignore fields you don't know.
 * `state` uses the same labels as the table (`ESTABLISHED`, `LISTEN`, `UNCONN`, ...).
 * `address` is shown as in the table: IPv4-mapped IPv6 is unwrapped to plain IPv4.
+* Text from processes and the file system (`name`, `cmdline`, `path`, `user`) shows control characters as escapes such as `\n` and `\x1b`, as on screen, and bytes that aren't UTF-8 as `�`.
 * `traffic` holds a TCP connection's totals from the kernel: `bytes_sent` (data sent, retransmissions included), `bytes_received`, `rtt_ms`, and `retransmits`; `null` for other sockets. A single snapshot has no speeds; watch them in the TUI.
 * `host` is the address's host name from a reverse DNS lookup, only with `--resolve` (otherwise `null`, as it is for the local address and for addresses without a name).
 * `service` is the port's name from `/etc/services` (`null` for unnamed and ephemeral ports, and always with `--numeric`). For raw sockets, `port` is the IP protocol number and `service` its name.
@@ -192,6 +195,9 @@ git push origin master v0.2.1
 
 * **Linux `/proc` Requirement:** `sockettop` relies on Linux's `/proc/net/*` and `/proc/<pid>/fd` pseudo-filesystems and is intended for Linux systems.
 * **Unmapped Sockets & Process Visibility:** Sockets without an active owning process (such as `TIME-WAIT` sockets) or sockets belonging to processes owned by other users show `-` in the table, and the inspector says which of the two it is, unless `sockettop` runs with sufficient privileges (for example via `sudo` or appropriate capabilities).
+
+* **Safe with untrusted names:** Any user can name a process or a socket path, and choose odd bytes or terminal escape codes. SocketTop shows such characters as visible escapes (`\x1b[31m`) and keeps working when a path isn't valid UTF-8.
+* **Load:** A refresh reads every process's open files. On a desktop the interactive view uses a few percent of one core; with 10,000 sockets open, about 11% at the default one-second interval (`-d 2` halves that).
 
 ## Stability
 
