@@ -1,5 +1,7 @@
 # socktop
 
+[![CI](https://github.com/harrisonlake/socktop/actions/workflows/ci.yml/badge.svg)](https://github.com/harrisonlake/socktop/actions/workflows/ci.yml)
+
 A terminal-based network socket monitor for Linux built in Rust with `ratatui` and `crossterm`. `socktop` reads `/proc/net/{tcp,tcp6,udp,udp6}` and maps socket inodes to owning processes via `/proc/<pid>/fd`, offering an interactive terminal UI as well as one-shot snapshots as a plain-text table (`--once`) or JSON (`--json`).
 
 <img width="1920" height="1163" alt="socktop-preview" src="https://github.com/user-attachments/assets/60dc049a-66aa-4819-93d4-74a50ebcef0b" />
@@ -31,6 +33,18 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **`src/ui.rs`:** Renders the status header, scrollable socket table, optional `[i]` socket inspector pane, and context-sensitive footer using `ratatui`.
 
 ## Installation & Usage
+
+### Download
+
+Each [release](https://github.com/harrisonlake/socktop/releases/latest) has a static binary for **x86-64** and **ARM64** Linux (such as a Raspberry Pi or an ARM server), with no system libraries needed:
+
+```bash
+# Pick x86_64 or aarch64 to match `uname -m`
+tar -xzf socktop-<version>-x86_64-linux.tar.gz
+./socktop
+```
+
+Each archive has a `.sha256` file to check it with `sha256sum -c`. Or build from source with `cargo install --git https://github.com/harrisonlake/socktop`.
 
 ### Build and Run
 
@@ -85,8 +99,21 @@ socktop --json --proto tcp --state listen | jq -r '.sockets[] | "\(.local.port)\
 
 ```bash
 cargo fmt && cargo clippy && cargo test
-
 ```
+
+[CI](.github/workflows/ci.yml) runs the same checks on every push and pull request, with clippy warnings treated as errors, and runs the tests on both x86-64 and ARM64.
+
+### Releasing
+
+Pushing a version tag runs the [release workflow](.github/workflows/release.yml). It checks that the tag matches the version in `Cargo.toml`, builds and tests both static binaries, and publishes the release with the tag's annotation as its notes:
+
+```bash
+# After bumping `version` in Cargo.toml and committing:
+git tag -a v0.2.1 --cleanup=verbatim -F notes.md
+git push origin master v0.2.1
+```
+
+`--cleanup=verbatim` keeps Markdown headings in the notes; without it git drops lines starting with `#`.
 
 ## Keybindings
 

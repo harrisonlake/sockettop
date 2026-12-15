@@ -1,0 +1,113 @@
+# Publishes a GitHub release when a version tag such as v0.2.1 is pushed.
+#
+# Builds a static (musl) binary for x86-64 and ARM64 Linux on native runners, packages each as
+# socktop-<tag>-<arch>-linux.tar.gz with a .sha256 checksum, and creates the release. The release
+# notes are the tag's annotation, so write them when tagging:
+#
+#   git tag -a v0.2.1 --cleanup=verbatim -F notes.md
+#
+# (`--cleanup=verbatim` keeps Markdown headings; git would otherwise drop lines starting with #.)
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the tag matches the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - run: cargo test --locked
+
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Check the binary is static and reports the right version
+        run: |
+          bin=target/${{ matrix.target }}/release/socktop
+          file "$bin"
+          file "$bin" | grep -q 'static'
+          test "$("$bin" --version)" = "socktop ${GITHUB_REF_NAME#v}"
+
+      - name: Package
+        run: |
+          name="socktop-${GITHUB_REF_NAME}-${{ matrix.arch }}-linux.tar.gz"
+          tar -czf "$name" -C target/${{ matrix.target }}/release socktop
+          sha256sum "$name" > "$name.sha256"
+          cat "$name.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: socktop-${{ matrix.arch }}
+          path: socktop-*-linux.tar.gz*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # Read the notes from the tag's annotation through the API: actions/checkout fetches tags
+      # without their annotation. A lightweight tag has none, so GitHub generates notes instead.
+      - name: Read release notes from the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          if [ "$(echo "$ref" | jq -r .object.type)" = "tag" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/tags/$(echo "$ref" | jq -r .object.sha)" \
+              --jq .message > notes.md
+            echo "NOTES_ARGS=--notes-file notes.md" >> "$GITHUB_ENV"
+          else
+            echo "::warning::$GITHUB_REF_NAME is a lightweight tag; using generated notes"
+            echo "NOTES_ARGS=--generate-notes" >> "$GITHUB_ENV"
+          fi
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          # NOTES_ARGS holds two words on purpose, so it is left unquoted.
+          # shellcheck disable=SC2086
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "socktop $GITHUB_REF_NAME" \
+            --verify-tag \
+            $NOTES_ARGS
