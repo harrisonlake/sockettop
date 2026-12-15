@@ -30,12 +30,16 @@ pub struct ProcessGroup {
     pub tcp: usize,
     /// Number of UDP and UDP6 sockets.
     pub udp: usize,
-    /// Number of TCP sockets in `LISTEN`.
+    /// Number of Unix domain sockets.
+    pub unix: usize,
+    /// Number of TCP and Unix sockets in `LISTEN`.
     pub listen: usize,
-    /// Number of sockets in `ESTABLISHED`.
+    /// Number of sockets in `ESTABLISHED` (`CONNECTED` for Unix sockets).
     pub established: usize,
     /// Local addresses the process accepts on: TCP `LISTEN` and unconnected UDP sockets.
     pub listening: Vec<SocketAddr>,
+    /// Paths of the process's listening Unix sockets.
+    pub listening_paths: Vec<String>,
     /// Remote hosts with at least one connection, most connections first.
     pub remote_hosts: Vec<(IpAddr, usize)>,
     /// Every socket in the group, to mark the group when one of them is new.
@@ -53,9 +57,11 @@ impl ProcessGroup {
             sockets: 0,
             tcp: 0,
             udp: 0,
+            unix: 0,
             listen: 0,
             established: 0,
             listening: Vec::new(),
+            listening_paths: Vec::new(),
             remote_hosts: Vec::new(),
             socket_keys: Vec::new(),
         }
@@ -92,9 +98,25 @@ pub fn group_by_process(sockets: &[SocketEntry], proc_map: &InodeMap) -> Vec<Pro
         });
         let group = &mut groups[slot];
 
-        group.uid.get_or_insert(sock.uid);
+        if let Some(uid) = sock.uid {
+            group.uid.get_or_insert(uid);
+        }
         group.sockets += 1;
         group.socket_keys.push(socket_key(sock));
+        if let Some(unix) = &sock.unix {
+            group.unix += 1;
+            if sock.state == TcpState::Listen {
+                group.listen += 1;
+                if let Some(path) = &unix.path {
+                    group.listening_paths.push(path.clone());
+                }
+            }
+            if sock.state == TcpState::Established {
+                group.established += 1;
+            }
+            // No IP endpoints: nothing more to count.
+            continue;
+        }
         if sock.proto.starts_with("tcp") {
             group.tcp += 1;
         } else {
@@ -125,6 +147,8 @@ pub fn group_by_process(sockets: &[SocketEntry], proc_map: &InodeMap) -> Vec<Pro
         group.remote_hosts = list;
         group.listening.sort();
         group.listening.dedup();
+        group.listening_paths.sort();
+        group.listening_paths.dedup();
     }
 
     groups.sort_by(|a, b| {
@@ -184,10 +208,11 @@ mod tests {
             local_addr: local.parse().unwrap(),
             remote_addr: remote.parse().unwrap(),
             state,
-            uid: 1000,
+            uid: Some(1000),
             inode,
             tx_queue: 0,
             rx_queue: 0,
+            unix: None,
         }
     }
 

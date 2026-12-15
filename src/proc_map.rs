@@ -27,6 +27,14 @@ pub struct ProcessInfo {
 /// that opened the socket before forking) comes first.
 pub type InodeMap = HashMap<u64, Vec<ProcessInfo>>;
 
+/// The user a process runs as: the owner of its `/proc/<pid>` directory. `None` if it exited.
+pub fn process_uid(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|m| m.uid())
+}
+
 /// Returns the owner shown in the table's `PID` column: the lowest PID holding `inode`.
 pub fn primary_owner(map: &InodeMap, inode: u64) -> Option<&ProcessInfo> {
     map.get(&inode).and_then(|owners| owners.first())

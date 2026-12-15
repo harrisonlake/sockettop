@@ -1,7 +1,8 @@
-//! Parses Linux `/proc/net/{tcp,tcp6,udp,udp6}` socket tables into typed entries.
+//! Parses Linux `/proc/net/{tcp,tcp6,udp,udp6,unix}` socket tables into typed entries.
 //!
 //! Keeps IPv4 and IPv6 hex decoding and UDP state formatting isolated here so the
-//! TUI and process mapper work with standard `std::net::SocketAddr` values.
+//! TUI and process mapper work with standard `std::net::SocketAddr` values. Unix domain
+//! sockets have no IP endpoints; they carry a [`UnixInfo`] instead.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -46,6 +47,7 @@ pub const MAX_ADDR_WIDTH: usize = 47;
 pub fn address_column_width(sockets: &[SocketEntry]) -> usize {
     sockets
         .iter()
+        .filter(|sock| sock.unix.is_none())
         .flat_map(|sock| [sock.local_addr, sock.remote_addr])
         .map(|addr| format_socket_addr(addr).chars().count())
         .max()
@@ -125,26 +127,76 @@ impl TcpState {
     }
 }
 
-/// Parsed representation of a single socket row from `/proc/net/{tcp,tcp6,udp,udp6}`.
+/// Parsed representation of a single socket row from `/proc/net/{tcp,tcp6,udp,udp6,unix}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketEntry {
-    /// Protocol label displayed in tables (`"tcp"`, `"tcp6"`, `"udp"`, or `"udp6"`).
+    /// Protocol label displayed in tables (`"tcp"`, `"tcp6"`, `"udp"`, `"udp6"`, or `"unix"`).
     pub proto: &'static str,
-    /// Local IP address and port.
+    /// Local IP address and port; `0.0.0.0:0` for Unix sockets, which have none.
     pub local_addr: SocketAddr,
-    /// Remote IP address and port.
+    /// Remote IP address and port; `0.0.0.0:0` for Unix sockets, which have none.
     pub remote_addr: SocketAddr,
-    /// Kernel socket state (decoded via [`TcpState`]).
+    /// Kernel socket state (decoded via [`TcpState`]; see [`parse_unix_line`] for Unix sockets).
     pub state: TcpState,
-    /// Numeric user ID owning the socket.
-    pub uid: u32,
+    /// Numeric user ID owning the socket. `/proc/net/unix` has none, so Unix sockets take their
+    /// owning process's user, and stay `None` when the owner is hidden.
+    pub uid: Option<u32>,
     /// Socket inode number used to join against `/proc/<pid>/fd`.
     pub inode: u64,
     /// Bytes queued for sending (TCP: not yet acknowledged by the peer).
     pub tx_queue: u32,
     /// Bytes received but not yet read by the owning process.
     pub rx_queue: u32,
+    /// Type and path of a Unix domain socket; `None` for TCP and UDP sockets.
+    pub unix: Option<UnixInfo>,
 }
+
+/// The type of a Unix domain socket, from the `Type` column of `/proc/net/unix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnixKind {
+    /// `SOCK_STREAM` (`0001`): a connection, like TCP.
+    Stream,
+    /// `SOCK_DGRAM` (`0002`): separate messages, like UDP.
+    Dgram,
+    /// `SOCK_SEQPACKET` (`0005`): a connection that keeps message boundaries.
+    SeqPacket,
+    /// Any other type code, kept for visibility.
+    Other(u16),
+}
+
+impl UnixKind {
+    fn from_code(code: u16) -> Self {
+        match code {
+            1 => Self::Stream,
+            2 => Self::Dgram,
+            5 => Self::SeqPacket,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Lowercase name shown in the TYPE column and in JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::Dgram => "dgram",
+            Self::SeqPacket => "seqpacket",
+            Self::Other(_) => "unknown",
+        }
+    }
+}
+
+/// What a Unix domain socket has instead of IP endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnixInfo {
+    /// Socket type.
+    pub kind: UnixKind,
+    /// Filesystem path it is bound to; abstract names start with `@`. `None` for unnamed
+    /// sockets, such as the client end of most connections.
+    pub path: Option<String>,
+}
+
+/// Width of the TYPE column in the Unix socket view: the longest type, `seqpacket`.
+pub const UNIX_KIND_WIDTH: usize = 9;
 
 /// Identifies one socket across refreshes.
 ///
@@ -264,10 +316,11 @@ fn parse_socket_line(
         local_addr,
         remote_addr,
         state,
-        uid,
+        uid: Some(uid),
         inode,
         tx_queue,
         rx_queue,
+        unix: None,
     })
 }
 
@@ -327,8 +380,102 @@ pub fn parse_proc_net_udp6(path: &Path) -> io::Result<Vec<SocketEntry>> {
     parse_tcp_reader(BufReader::new(file), "udp6", parse_ipv6_endpoint)
 }
 
+/// `__SO_ACCEPTCON` in the `Flags` column of `/proc/net/unix`: the socket is listening.
+const UNIX_ACCEPTCON: u32 = 0x0001_0000;
+
+/// Parses one data row of `/proc/net/unix`:
+///
+/// ```text
+/// Num       RefCount Protocol Flags    Type St Inode Path
+/// 0000000000000000: 00000002 00000000 00010000 0001 01 12345 /run/user/1000/bus
+/// ```
+///
+/// The state maps onto [`TcpState`] so filters and colours work unchanged: the listening flag is
+/// `Listen`, and the socket states `01`..=`04` (unconnected, connecting, connected,
+/// disconnecting) are `Close`, `SynSent`, `Established`, and `Closing`.
+/// [`display_state_for_proto`] gives them their Unix names.
+pub fn parse_unix_line(line: &str) -> Result<SocketEntry, String> {
+    // The inode is padded with spaces and the path may contain spaces, so walk the seven fixed
+    // fields one at a time and keep everything after them as the path.
+    let mut rest = line;
+    let mut fields = [""; 7];
+    for field in &mut fields {
+        rest = rest.trim_start_matches(' ');
+        let end = rest.find(' ').unwrap_or(rest.len());
+        *field = &rest[..end];
+        rest = &rest[end..];
+    }
+    let [_num, _refcount, _protocol, flags, kind, state, inode] = fields;
+    if inode.is_empty() {
+        return Err(format!("short /proc/net/unix line '{line}'"));
+    }
+
+    let hex32 = |v: &str| u32::from_str_radix(v, 16).map_err(|e| format!("invalid hex '{v}': {e}"));
+    let flags = hex32(flags)?;
+    let kind = UnixKind::from_code(
+        u16::from_str_radix(kind, 16).map_err(|e| format!("invalid type '{kind}': {e}"))?,
+    );
+    let state = if flags & UNIX_ACCEPTCON != 0 {
+        TcpState::Listen
+    } else {
+        match hex32(state)? {
+            1 => TcpState::Close,
+            2 => TcpState::SynSent,
+            3 => TcpState::Established,
+            4 => TcpState::Closing,
+            other => TcpState::Unknown(other as u8),
+        }
+    };
+    let inode = inode
+        .parse()
+        .map_err(|e| format!("invalid inode '{inode}': {e}"))?;
+    let path = rest.strip_prefix(' ').filter(|p| !p.is_empty());
+
+    let none = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    Ok(SocketEntry {
+        proto: "unix",
+        local_addr: none,
+        remote_addr: none,
+        state,
+        uid: None,
+        inode,
+        tx_queue: 0,
+        rx_queue: 0,
+        unix: Some(UnixInfo {
+            kind,
+            path: path.map(str::to_string),
+        }),
+    })
+}
+
+/// Parses Unix domain sockets from `/proc/net/unix` (or a mock file in tests), skipping the
+/// header and malformed rows.
+pub fn parse_proc_net_unix(path: &Path) -> io::Result<Vec<SocketEntry>> {
+    let reader = BufReader::new(File::open(path)?);
+    let mut entries = Vec::new();
+    for (idx, line) in reader.lines().enumerate() {
+        let line = line?;
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(entry) = parse_unix_line(&line) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
 /// Returns a display state label suited to the socket protocol.
 pub fn display_state_for_proto(proto: &str, state: TcpState) -> &'static str {
+    if proto == "unix" {
+        return match state {
+            TcpState::Close => "UNCONN",
+            TcpState::SynSent => "CONNECTING",
+            TcpState::Established => "CONNECTED",
+            TcpState::Closing => "DISCONNECTING",
+            other => other.as_str(),
+        };
+    }
     // UDP sockets report kernel state `07` (`TCP_CLOSE`) for unconnected sockets; show `UNCONN` instead.
     if matches!(proto, "udp" | "udp6") {
         match state {
@@ -462,10 +609,11 @@ mod tests {
             local_addr: local.parse().unwrap(),
             remote_addr: remote.parse().unwrap(),
             state: TcpState::Established,
-            uid: 0,
+            uid: Some(0),
             inode: 1,
             tx_queue: 0,
             rx_queue: 0,
+            unix: None,
         }
     }
 
@@ -501,5 +649,51 @@ mod tests {
 
         let ipv4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         assert_eq!(format_socket_addr(ipv4), "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn parses_unix_sockets_from_proc_net_unix() {
+        let data = "Num       RefCount Protocol Flags    Type St Inode Path\n\
+0000000000000000: 00000002 00000000 00010000 0001 01 20112 /run/user/1000/bus\n\
+0000000000000000: 00000003 00000000 00000000 0001 03   812\n\
+0000000000000000: 00000002 00000000 00000000 0002 01 105664 @/tmp/.X11-unix/X0\n\
+0000000000000000: 00000002 00000000 00000000 0005 02 777 /tmp/my socket\n\
+0000000000000000: 00000002 00000000 00000000 0001 04 778 /run/a\n\
+garbage line\n";
+        let path = std::env::temp_dir().join(format!("socktop-unix-{}", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        let entries = parse_proc_net_unix(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(entries.len(), 5, "the garbage line is skipped");
+
+        let summary: Vec<(&str, &str, Option<&str>, u64)> = entries
+            .iter()
+            .map(|e| {
+                let unix = e.unix.as_ref().unwrap();
+                (
+                    unix.kind.as_str(),
+                    display_state_for_proto(e.proto, e.state),
+                    unix.path.as_deref(),
+                    e.inode,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                // The listening flag wins over the socket state.
+                ("stream", "LISTEN", Some("/run/user/1000/bus"), 20112),
+                // Unnamed, with the inode padded by spaces.
+                ("stream", "CONNECTED", None, 812),
+                // Abstract names keep the kernel's `@`.
+                ("dgram", "UNCONN", Some("@/tmp/.X11-unix/X0"), 105664),
+                // Paths may contain spaces.
+                ("seqpacket", "CONNECTING", Some("/tmp/my socket"), 777),
+                ("stream", "DISCONNECTING", Some("/run/a"), 778),
+            ]
+        );
+        assert!(entries.iter().all(|e| e.proto == "unix" && e.uid.is_none()));
+        // Unix sockets don't widen the address columns.
+        assert_eq!(address_column_width(&entries), MIN_ADDR_WIDTH);
     }
 }

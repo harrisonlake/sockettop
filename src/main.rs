@@ -33,7 +33,7 @@ use groups::{GroupKey, ProcessGroup, format_group_table, group_by_process};
 use net_sockets::{
     SocketEntry, SocketKey, TcpState, address_column_width, display_ip, display_state_for_proto,
     format_socket_addr, parse_proc_net_tcp, parse_proc_net_tcp6, parse_proc_net_udp,
-    parse_proc_net_udp6, socket_key,
+    parse_proc_net_udp6, parse_proc_net_unix, socket_key,
 };
 use proc_map::{InodeMap, build_inode_map, count_hidden_owners, owner_label, primary_owner};
 use ui::{TableLayout, UiSnapshot, clicked_row, draw_ui};
@@ -79,9 +79,11 @@ usage: socktop [--once | --json] [--group] [--proto <p>] [--state <s>] [--search
   --json              print one snapshot as JSON to stdout and exit
   --group             one row per process with its socket counts (with --once, or the starting
                       view; P switches views in the interactive view)
-  --proto <p>         show only all, tcp, or udp sockets
+  --proto <p>         show only all (TCP and UDP), tcp, udp, or unix sockets
   --state <s>         show only all, established, listen, close-wait, time-wait, or unconn sockets
-  --search <text>     show only sockets matching text: process, PID, address, port, protocol, or state
+                      (connected is the same as established, for unix sockets)
+  --search <text>     show only sockets matching text: process, PID, address, port, protocol, or
+                      state; for unix sockets, path and type
   --interval-ms <ms>  refresh interval for the interactive view (default 1000)
   -V, --version       show the version
   -h, --help          show this help
@@ -106,9 +108,13 @@ enum SocketFilter {
 }
 
 impl SocketFilter {
-    /// Parses a `--state` value, ignoring case: the header labels such as `listen` or `time-wait`.
+    /// Parses a `--state` value, ignoring case: the header labels such as `listen` or `time-wait`,
+    /// and `connected`, the Unix name for `established`.
     fn from_cli(value: &str) -> Option<Self> {
         let value = value.to_ascii_uppercase();
+        if value == "CONNECTED" {
+            return Some(Self::Established);
+        }
         [
             Self::All,
             Self::Established,
@@ -122,18 +128,26 @@ impl SocketFilter {
     }
 
     /// Returns `true` if this state can match sockets of `proto`, mirroring the `f` key's cycle:
-    /// UDP sockets are never `LISTEN`, `CLOSE-WAIT`, or `TIME-WAIT`, and TCP sockets never `UNCONN`.
+    /// UDP sockets are never `LISTEN`, `CLOSE-WAIT`, or `TIME-WAIT`, TCP sockets never `UNCONN`,
+    /// and Unix sockets never `CLOSE-WAIT` or `TIME-WAIT`.
     fn applies_to(self, proto: ProtoFilter) -> bool {
         match proto {
             ProtoFilter::All => true,
             ProtoFilter::Tcp => self != Self::Unconn,
             ProtoFilter::Udp => matches!(self, Self::All | Self::Established | Self::Unconn),
+            ProtoFilter::Unix => !matches!(self, Self::CloseWait | Self::TimeWait),
         }
     }
 
     /// Cycles through state filters appropriate for the active protocol mode.
     fn next_for_proto(self, proto: ProtoFilter) -> Self {
         match proto {
+            ProtoFilter::Unix => match self {
+                Self::All => Self::Established,
+                Self::Established => Self::Listen,
+                Self::Listen => Self::Unconn,
+                _ => Self::All,
+            },
             ProtoFilter::Udp => match self {
                 Self::All => Self::Unconn,
                 Self::Unconn => Self::All,
@@ -159,7 +173,20 @@ impl SocketFilter {
                 // Drop TCP-only states (such as `LISTEN` or `TIME-WAIT`) when restricting to UDP.
                 _ => Self::All,
             },
+            ProtoFilter::Unix => match self {
+                Self::CloseWait | Self::TimeWait => Self::All,
+                _ => self,
+            },
             ProtoFilter::All | ProtoFilter::Tcp => self,
+        }
+    }
+
+    /// Header label under `proto`: Unix sockets call `ESTABLISHED` `CONNECTED`.
+    fn label_for(self, proto: ProtoFilter) -> &'static str {
+        if proto == ProtoFilter::Unix && self == Self::Established {
+            "CONNECTED"
+        } else {
+            self.label()
         }
     }
 
@@ -190,8 +217,11 @@ impl SocketFilter {
             Self::TimeWait => {
                 !matches!(entry.proto, "udp" | "udp6") && entry.state == TcpState::TimeWait
             }
-            // UDP sockets report unconnected state using kernel code `07` (`TcpState::Close`).
-            Self::Unconn => matches!(entry.proto, "udp" | "udp6") && entry.state == TcpState::Close,
+            // UDP sockets report unconnected state using kernel code `07` (`TcpState::Close`);
+            // unconnected Unix sockets are parsed into the same state.
+            Self::Unconn => {
+                matches!(entry.proto, "udp" | "udp6" | "unix") && entry.state == TcpState::Close
+            }
         }
     }
 }
@@ -199,21 +229,25 @@ impl SocketFilter {
 /// Protocol filter applied across IPv4 and IPv6 socket tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProtoFilter {
-    /// Shows all supported protocols (`tcp`, `tcp6`, `udp`, `udp6`).
+    /// Shows every TCP and UDP socket (`tcp`, `tcp6`, `udp`, `udp6`). Unix sockets are left out:
+    /// a desktop has hundreds, which would bury the network connections.
     All,
     /// Shows only TCP sockets (`tcp` and `tcp6`).
     Tcp,
     /// Shows only UDP sockets (`udp` and `udp6`).
     Udp,
+    /// Shows only Unix domain sockets, with their own table columns.
+    Unix,
 }
 
 impl ProtoFilter {
-    /// Parses a `--proto` value, ignoring case: `all`, `tcp`, or `udp`.
+    /// Parses a `--proto` value, ignoring case: `all`, `tcp`, `udp`, or `unix`.
     fn from_cli(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
             "all" => Some(Self::All),
             "tcp" => Some(Self::Tcp),
             "udp" => Some(Self::Udp),
+            "unix" => Some(Self::Unix),
             _ => None,
         }
     }
@@ -223,7 +257,8 @@ impl ProtoFilter {
         match self {
             Self::All => Self::Tcp,
             Self::Tcp => Self::Udp,
-            Self::Udp => Self::All,
+            Self::Udp => Self::Unix,
+            Self::Unix => Self::All,
         }
     }
 
@@ -233,15 +268,17 @@ impl ProtoFilter {
             Self::All => "ALL",
             Self::Tcp => "TCP",
             Self::Udp => "UDP",
+            Self::Unix => "UNIX",
         }
     }
 
     /// Returns `true` when `entry.proto` matches this protocol filter.
     fn matches(self, entry: &SocketEntry) -> bool {
         match self {
-            Self::All => true,
+            Self::All => entry.unix.is_none(),
             Self::Tcp => matches!(entry.proto, "tcp" | "tcp6"),
             Self::Udp => matches!(entry.proto, "udp" | "udp6"),
+            Self::Unix => entry.unix.is_some(),
         }
     }
 }
@@ -257,16 +294,29 @@ enum SortMode {
     RemotePort,
     /// Sorts by owning PID (unmapped sockets sort last).
     Pid,
+    /// Sorts Unix sockets by path (unnamed sockets sort last).
+    Path,
 }
 
 impl SortMode {
-    /// Cycles through sort modes when pressing `s`.
-    fn next(self) -> Self {
-        match self {
-            Self::None => Self::LocalPort,
-            Self::LocalPort => Self::RemotePort,
-            Self::RemotePort => Self::Pid,
-            Self::Pid => Self::None,
+    /// Cycles through sort modes when pressing `s`: by path instead of port for Unix sockets.
+    fn next(self, unix: bool) -> Self {
+        match (self, unix) {
+            (Self::None, false) => Self::LocalPort,
+            (Self::LocalPort, false) => Self::RemotePort,
+            (Self::RemotePort, false) => Self::Pid,
+            (Self::None, true) => Self::Path,
+            (Self::Path, true) => Self::Pid,
+            _ => Self::None,
+        }
+    }
+
+    /// Drops a sort that the new protocol view has no column for (ports for Unix sockets, paths
+    /// for TCP and UDP).
+    fn sanitize(self, unix: bool) -> Self {
+        match (self, unix) {
+            (Self::LocalPort | Self::RemotePort, true) | (Self::Path, false) => Self::None,
+            _ => self,
         }
     }
 
@@ -277,6 +327,7 @@ impl SortMode {
             Self::LocalPort => "LOCAL-PORT",
             Self::RemotePort => "REMOTE-PORT",
             Self::Pid => "PID",
+            Self::Path => "PATH",
         }
     }
 }
@@ -299,6 +350,17 @@ fn sort_sockets(sockets: &mut [SocketEntry], proc_map: &InodeMap, mode: SortMode
                     .port()
                     .cmp(&b.remote_addr.port())
                     .then_with(|| a.inode.cmp(&b.inode))
+            });
+        }
+        SortMode::Path => {
+            // `None` sorts after every path, so unnamed sockets come last.
+            let path = |s: &SocketEntry| s.unix.as_ref().and_then(|u| u.path.clone());
+            sockets.sort_by(|a, b| {
+                match (path(a), path(b)) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (a, b) => b.is_some().cmp(&a.is_some()),
+                }
+                .then_with(|| a.inode.cmp(&b.inode))
             });
         }
         SortMode::Pid => {
@@ -338,6 +400,10 @@ fn load_all_sockets() -> io::Result<Vec<SocketEntry>> {
         SocketSource {
             path: "/proc/net/udp6",
             parser: parse_proc_net_udp6,
+        },
+        SocketSource {
+            path: "/proc/net/unix",
+            parser: parse_proc_net_unix,
         },
     ];
 
@@ -420,7 +486,10 @@ where
     if !cfg.view.state_filter.applies_to(cfg.view.proto_filter) {
         return Err(format!(
             "--state {} never matches --proto {} sockets",
-            cfg.view.state_filter.label().to_ascii_lowercase(),
+            cfg.view
+                .state_filter
+                .label_for(cfg.view.proto_filter)
+                .to_ascii_lowercase(),
             cfg.view.proto_filter.label().to_ascii_lowercase()
         ));
     }
@@ -527,6 +596,15 @@ fn copy_target(
         let pid = primary_owner(proc_map, entry.inode).ok_or(NO_OWNER)?.pid;
         return Ok((pid.to_string(), format!("copied PID {pid}")));
     }
+    // A Unix socket's `y` copies its path.
+    if let Some(unix) = &entry.unix {
+        let path = unix
+            .path
+            .clone()
+            .ok_or("nothing to copy: this socket has no path")?;
+        let notice = format!("copied {path}");
+        return Ok((path, notice));
+    }
     let connected =
         !display_ip(entry.remote_addr).is_unspecified() || entry.remote_addr.port() != 0;
     let addr = format_socket_addr(if connected {
@@ -538,12 +616,51 @@ fn copy_target(
     Ok((addr, notice))
 }
 
+/// Formats Unix sockets as a plain-text table for `--once --proto unix`. The path comes last so
+/// long paths don't push the other columns apart.
+fn format_unix_table(sockets: &[SocketEntry], proc_map: &InodeMap) -> String {
+    let rows: Vec<[String; 5]> = sockets
+        .iter()
+        .map(|sock| {
+            let unix = sock.unix.as_ref();
+            [
+                unix.map_or("-", |u| u.kind.as_str()).to_string(),
+                display_state_for_proto(sock.proto, sock.state).to_string(),
+                primary_owner(proc_map, sock.inode).map_or("-".to_string(), |p| p.pid.to_string()),
+                owner_label(proc_map, sock.inode).unwrap_or_else(|| "-".to_string()),
+                unix.and_then(|u| u.path.clone())
+                    .unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    let process_width = rows
+        .iter()
+        .map(|row| row[3].chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("PROCESS".len());
+
+    let mut out = format!(
+        "{:<9} {:<13} {:<8} {:<process_width$} {}\n",
+        "TYPE", "STATE", "PID", "PROCESS", "PATH"
+    );
+    out.push_str(&format!("{}\n", "-".repeat(33 + process_width + 4)));
+    for [kind, state, pid, process, path] in rows {
+        out.push_str(&format!(
+            "{kind:<9} {state:<13} {pid:<8} {process:<process_width$} {path}\n"
+        ));
+    }
+    out
+}
+
 /// Prints a single plain-text snapshot to stdout.
 fn print_once(view: &ViewOptions) -> io::Result<()> {
-    let proc_map = build_inode_map()?;
-    let sockets = filtered_snapshot(&load_all_sockets()?, &proc_map, view);
+    let (all_sockets, proc_map) = load_snapshot()?;
+    let sockets = filtered_snapshot(&all_sockets, &proc_map, view);
     let rendered = if view.grouped {
         format_group_table(&group_by_process(&sockets, &proc_map))
+    } else if view.proto_filter == ProtoFilter::Unix {
+        format_unix_table(&sockets, &proc_map)
     } else {
         format_socket_table(&sockets, &proc_map)
     };
@@ -556,8 +673,8 @@ fn print_once(view: &ViewOptions) -> io::Result<()> {
 
 /// Prints a single JSON snapshot to stdout for scripts (see [`json::format_sockets_json`]).
 fn print_json(view: &ViewOptions) -> io::Result<()> {
-    let proc_map = build_inode_map()?;
-    let sockets = filtered_snapshot(&load_all_sockets()?, &proc_map, view);
+    let (all_sockets, proc_map) = load_snapshot()?;
+    let sockets = filtered_snapshot(&all_sockets, &proc_map, view);
     let user_names = users::load_user_names(Path::new("/etc/passwd"));
     let rendered = json::format_sockets_json(&sockets, &proc_map, &user_names);
 
@@ -658,11 +775,23 @@ fn matches_search(entry: &SocketEntry, proc_map: &InodeMap, query: &str) -> bool
         })
     });
 
+    let state_str = display_state_for_proto(entry.proto, entry.state).to_ascii_lowercase();
+    // Unix sockets match on their path and type instead of addresses and ports.
+    if let Some(unix) = &entry.unix {
+        return proc_match
+            || unix
+                .path
+                .as_deref()
+                .is_some_and(|path| path.to_ascii_lowercase().contains(&needle))
+            || unix.kind.as_str().contains(&needle)
+            || entry.proto.contains(&needle)
+            || state_str.contains(&needle);
+    }
+
     let local_ip = entry.local_addr.ip().to_string().to_ascii_lowercase();
     let remote_ip = entry.remote_addr.ip().to_string().to_ascii_lowercase();
     let local_port = entry.local_addr.port().to_string();
     let remote_port = entry.remote_addr.port().to_string();
-    let state_str = display_state_for_proto(entry.proto, entry.state).to_ascii_lowercase();
 
     // Match exact port numbers so e.g. `"80"` does not falsely match port `"8080"`.
     proc_match
@@ -824,7 +953,23 @@ fn owner_filter_label(group: &ProcessGroup) -> String {
 
 /// Reads all socket tables and the inode-to-process map in one go.
 fn load_snapshot() -> io::Result<(Vec<SocketEntry>, InodeMap)> {
-    Ok((load_all_sockets()?, build_inode_map()?))
+    let mut sockets = load_all_sockets()?;
+    let proc_map = build_inode_map()?;
+    fill_unix_uids(&mut sockets, &proc_map);
+    Ok((sockets, proc_map))
+}
+
+/// Gives each Unix socket its owning process's user: `/proc/net/unix` has no UID column.
+/// Sockets whose owner is hidden keep `None`.
+fn fill_unix_uids(sockets: &mut [SocketEntry], proc_map: &InodeMap) {
+    let mut uids: HashMap<u32, Option<u32>> = HashMap::new();
+    for sock in sockets.iter_mut().filter(|s| s.unix.is_some()) {
+        if let Some(owner) = primary_owner(proc_map, sock.inode) {
+            sock.uid = *uids
+                .entry(owner.pid)
+                .or_insert_with(|| proc_map::process_uid(owner.pid));
+        }
+    }
 }
 
 /// Rows the selection moves per scroll-wheel step.
@@ -950,7 +1095,7 @@ fn event_loop(
                 user_names: &user_names,
                 interval_ms: interval.as_millis() as u64,
                 paused,
-                filter_label: view.state_filter.label(),
+                filter_label: view.state_filter.label_for(view.proto_filter),
                 proto_label: view.proto_filter.label(),
                 sort_label: view.sort_mode.label(),
                 search_query: &view.search_query,
@@ -959,9 +1104,15 @@ fn event_loop(
                 selected_socket,
                 refresh_error: refresh_error.as_deref(),
                 addr_width,
-                // Counted over every socket, not just the filtered rows.
+                // Counted over every TCP and UDP socket, not just the filtered rows.
                 hidden_owner_hint: hidden_owner_hint(
-                    count_hidden_owners(&proc_map, all_sockets.iter().map(|s| s.inode)),
+                    count_hidden_owners(
+                        &proc_map,
+                        all_sockets
+                            .iter()
+                            .filter(|s| s.unix.is_none())
+                            .map(|s| s.inode),
+                    ),
                     launched.elapsed(),
                     as_root,
                 ),
@@ -972,6 +1123,7 @@ fn event_loop(
                 owner_filter: owner_label.as_deref(),
                 no_color,
                 notice: notice.as_ref().map(|(text, _)| text.as_str()),
+                unix_view: view.proto_filter == ProtoFilter::Unix,
             };
             table_layout = draw_ui(frame, &snap, &mut table_state);
         })?;
@@ -1115,11 +1267,15 @@ fn event_loop(
                     KeyCode::Char('p') => {
                         view.proto_filter = view.proto_filter.next();
                         view.state_filter = view.state_filter.sanitize_for_proto(view.proto_filter);
+                        view.sort_mode = view
+                            .sort_mode
+                            .sanitize(view.proto_filter == ProtoFilter::Unix);
                         view_changed = true;
                     }
                     // The process view is always sorted by socket count.
                     KeyCode::Char('s') if !view.grouped => {
-                        view.sort_mode = view.sort_mode.next();
+                        view.sort_mode =
+                            view.sort_mode.next(view.proto_filter == ProtoFilter::Unix);
                         view_changed = true;
                     }
                     // `k` moves up and `j` moves down, as in vim and less.
@@ -1277,10 +1433,11 @@ mod tests {
             local_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port)),
             remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 0)),
             state,
-            uid: 1000,
+            uid: Some(1000),
             inode,
             tx_queue: 0,
             rx_queue: 0,
+            unix: None,
         }
     }
 
@@ -1887,20 +2044,22 @@ mod tests {
                 local_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 8080)),
                 remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 443)),
                 state: TcpState::Established,
-                uid: 1000,
+                uid: Some(1000),
                 inode: 20,
                 tx_queue: 0,
                 rx_queue: 0,
+                unix: None,
             },
             SocketEntry {
                 proto: "tcp",
                 local_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 53)),
                 remote_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 80)),
                 state: TcpState::Listen,
-                uid: 1000,
+                uid: Some(1000),
                 inode: 10,
                 tx_queue: 0,
                 rx_queue: 0,
+                unix: None,
             },
         ];
 
@@ -2074,5 +2233,96 @@ mod tests {
                 "socktop.fish is missing {flag}"
             );
         }
+    }
+
+    /// A Unix socket fixture, parsed from a `/proc/net/unix` line.
+    fn unix_socket(flags: &str, state: &str, inode: u64, path: &str) -> SocketEntry {
+        net_sockets::parse_unix_line(&format!(
+            "0000000000000000: 00000002 00000000 {flags} 0001 {state} {inode} {path}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn unix_sockets_have_their_own_protocol_mode() {
+        let tcp = sample_socket(443, TcpState::Established, 1);
+        let listener = unix_socket("00010000", "01", 2, "/run/user/1000/bus");
+        let connected = unix_socket("00000000", "03", 3, "");
+        let sockets = [tcp, listener, connected];
+        let map = InodeMap::new();
+        let shown = |proto, state| {
+            apply_filters(&sockets, &map, state, proto, "")
+                .iter()
+                .map(|s| s.inode)
+                .collect::<Vec<_>>()
+        };
+
+        // ALL keeps to TCP and UDP; UNIX shows only Unix sockets.
+        assert_eq!(shown(ProtoFilter::All, SocketFilter::All), [1]);
+        assert_eq!(shown(ProtoFilter::Unix, SocketFilter::All), [2, 3]);
+        assert_eq!(shown(ProtoFilter::Unix, SocketFilter::Listen), [2]);
+        assert_eq!(shown(ProtoFilter::Unix, SocketFilter::Established), [3]);
+        assert_eq!(ProtoFilter::Udp.next(), ProtoFilter::Unix);
+        assert_eq!(ProtoFilter::Unix.next(), ProtoFilter::All);
+
+        // `f` cycles the states Unix sockets can be in, named as they are.
+        let mut state = SocketFilter::All;
+        let mut labels = Vec::new();
+        for _ in 0..4 {
+            state = state.next_for_proto(ProtoFilter::Unix);
+            labels.push(state.label_for(ProtoFilter::Unix));
+        }
+        assert_eq!(labels, ["CONNECTED", "LISTEN", "UNCONN", "ALL"]);
+
+        // Search matches the path.
+        let found = apply_filters(
+            &sockets,
+            &map,
+            SocketFilter::All,
+            ProtoFilter::Unix,
+            "user/1000",
+        );
+        assert_eq!(found.len(), 1);
+        // `s` sorts by path, with unnamed sockets last; ports don't apply.
+        assert_eq!(SortMode::None.next(true), SortMode::Path);
+        assert_eq!(SortMode::LocalPort.sanitize(true), SortMode::None);
+        let mut sorted = vec![sockets[2].clone(), sockets[1].clone()];
+        sort_sockets(&mut sorted, &map, SortMode::Path);
+        assert_eq!(sorted[0].inode, 2);
+    }
+
+    #[test]
+    fn unix_cli_flags_and_copy() {
+        let args = |list: &[&str]| {
+            std::iter::once("socktop".to_string())
+                .chain(list.iter().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let cfg = parse_args(args(&["--proto", "unix", "--state", "connected"])).unwrap();
+        assert_eq!(cfg.view.proto_filter, ProtoFilter::Unix);
+        assert_eq!(cfg.view.state_filter, SocketFilter::Established);
+        assert_eq!(
+            parse_args(args(&["--proto", "unix", "--state", "time-wait"])).unwrap_err(),
+            "--state time-wait never matches --proto unix sockets"
+        );
+
+        // `y` copies a Unix socket's path, and explains when it has none.
+        let named = unix_socket("00010000", "01", 2, "/run/user/1000/bus");
+        let unnamed = unix_socket("00000000", "03", 3, "");
+        let map = InodeMap::new();
+        assert_eq!(
+            copy_target(false, Some(&named), None, &map).map(|(text, _)| text),
+            Ok("/run/user/1000/bus".to_string())
+        );
+        assert!(copy_target(false, Some(&unnamed), None, &map).is_err());
+
+        let table = format_unix_table(&[named, unnamed], &map);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines[0], "TYPE      STATE         PID      PROCESS PATH");
+        assert_eq!(
+            lines[2],
+            "stream    LISTEN        -        -       /run/user/1000/bus"
+        );
+        assert_eq!(lines[3], "stream    CONNECTED     -        -       -");
     }
 }

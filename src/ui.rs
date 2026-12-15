@@ -14,8 +14,8 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
 use crate::groups::ProcessGroup;
 use crate::net_sockets::{
-    MIN_ADDR_WIDTH, SocketEntry, SocketKey, TcpState, display_state_for_proto, format_socket_addr,
-    socket_key,
+    MIN_ADDR_WIDTH, SocketEntry, SocketKey, TcpState, UNIX_KIND_WIDTH, UnixInfo,
+    display_state_for_proto, format_socket_addr, socket_key,
 };
 use crate::proc_map::{InodeMap, owner_label, primary_owner};
 use crate::users::format_user;
@@ -67,12 +67,14 @@ pub struct UiSnapshot<'a> {
     pub no_color: bool,
     /// Short-lived message after an action, such as what `y` copied; shown after LIVE.
     pub notice: Option<&'a str>,
+    /// `true` when the protocol filter is UNIX: tables show Unix socket columns.
+    pub unix_view: bool,
 }
 
 /// Returns cell styling for a socket state, distinguishing UDP `UNCONN` from TCP states.
 fn state_style(proto: &str, state: &TcpState) -> Style {
     // Muted cyan distinguishes connectionless UDP sockets from TCP connection states.
-    if matches!(proto, "udp" | "udp6") && *state == TcpState::Close {
+    if matches!(proto, "udp" | "udp6" | "unix") && *state == TcpState::Close {
         return Style::default().fg(Color::Cyan);
     }
 
@@ -219,11 +221,61 @@ fn hidden_owner_hint_text(count: usize) -> String {
 
 /// Builds the inspector pane's lines for the selected socket.
 fn inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
-    let label = |text: &'a str| Span::styled(text, Style::default().fg(Color::Yellow));
-
     let Some(sock) = snap.selected_socket else {
         return vec![Line::from("No socket selected.")];
     };
+
+    let mut lines = if let Some(unix) = &sock.unix {
+        unix_inspector_lines(snap, sock, unix)
+    } else {
+        inet_inspector_lines(snap, sock)
+    };
+    push_owner_lines(snap, sock, &mut lines);
+    lines
+}
+
+/// Path line text for a Unix socket: abstract names (`@…`) and unnamed sockets are explained.
+fn unix_path_text(path: Option<&str>) -> String {
+    match path {
+        Some(path) if path.starts_with('@') => format!("{path}  (abstract: a name, not a file)"),
+        Some(path) => path.to_string(),
+        None => "none (unnamed, such as the client end of a connection)".to_string(),
+    }
+}
+
+/// The inspector's first lines for a Unix domain socket.
+fn unix_inspector_lines<'a>(
+    snap: &UiSnapshot<'a>,
+    sock: &SocketEntry,
+    unix: &UnixInfo,
+) -> Vec<Line<'a>> {
+    let label = |text: &'a str| Span::styled(text, Style::default().fg(Color::Yellow));
+    vec![
+        Line::from(vec![
+            label("Type / State: "),
+            Span::raw(format!(
+                "unix {}  |  {}",
+                unix.kind.as_str(),
+                display_state_for_proto(sock.proto, sock.state)
+            )),
+            label("    User: "),
+            Span::raw(
+                sock.uid
+                    .map_or_else(|| "-".to_string(), |uid| format_user(snap.user_names, uid)),
+            ),
+            label("    Inode: "),
+            Span::raw(sock.inode.to_string()),
+        ]),
+        Line::from(vec![
+            label("Path:    "),
+            Span::raw(unix_path_text(unix.path.as_deref())),
+        ]),
+    ]
+}
+
+/// The inspector's first lines for a TCP or UDP socket.
+fn inet_inspector_lines<'a>(snap: &UiSnapshot<'a>, sock: &SocketEntry) -> Vec<Line<'a>> {
+    let label = |text: &'a str| Span::styled(text, Style::default().fg(Color::Yellow));
 
     // Show the normalized display address, and the exact kernel form only when it differs
     // (for example IPv4-mapped IPv6 such as `[::ffff:10.0.0.1]:443`).
@@ -237,7 +289,7 @@ fn inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
         }
     };
 
-    let mut lines = vec![
+    vec![
         Line::from(vec![
             label("Proto / State: "),
             Span::raw(format!(
@@ -246,7 +298,10 @@ fn inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
                 display_state_for_proto(sock.proto, sock.state)
             )),
             label("    User: "),
-            Span::raw(format_user(snap.user_names, sock.uid)),
+            Span::raw(
+                sock.uid
+                    .map_or_else(|| "-".to_string(), |uid| format_user(snap.user_names, uid)),
+            ),
             label("    Inode: "),
             Span::raw(sock.inode.to_string()),
         ]),
@@ -266,8 +321,12 @@ fn inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
                 format_bytes(sock.rx_queue)
             )),
         ]),
-    ];
+    ]
+}
 
+/// Appends the owning process, its command, and any other processes sharing the socket.
+fn push_owner_lines<'a>(snap: &UiSnapshot<'a>, sock: &SocketEntry, lines: &mut Vec<Line<'a>>) {
+    let label = |text: &'a str| Span::styled(text, Style::default().fg(Color::Yellow));
     let owners = snap
         .proc_map
         .get(&sock.inode)
@@ -278,7 +337,7 @@ fn inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
             label("Process: "),
             Span::raw(missing_owner_text(sock.inode, snap.as_root)),
         ]));
-        return lines;
+        return;
     };
 
     lines.push(Line::from(vec![
@@ -314,8 +373,6 @@ fn inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
             )));
         }
     }
-
-    lines
 }
 
 /// Most listening addresses and remote hosts the process inspector lists before a count.
@@ -369,13 +426,24 @@ fn group_inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
             Span::raw(group.cmdline.clone().unwrap_or_else(|| "-".to_string())),
         ]));
     }
-    lines.push(Line::from(vec![
-        label("Sockets: "),
-        Span::raw(format!(
+    let counts = if snap.unix_view {
+        format!(
+            "{}  |  LISTEN {}  CONNECTED {}",
+            group.sockets, group.listen, group.established
+        )
+    } else {
+        format!(
             "{}  |  TCP {}  UDP {}  |  LISTEN {}  ESTABLISHED {}",
             group.sockets, group.tcp, group.udp, group.listen, group.established
-        )),
-    ]));
+        )
+    };
+    lines.push(Line::from(vec![label("Sockets: "), Span::raw(counts)]));
+    if !group.listening_paths.is_empty() {
+        lines.push(Line::from(vec![
+            label("Listening: "),
+            Span::raw(join_limited(group.listening_paths.clone())),
+        ]));
+    }
     if !group.listening.is_empty() {
         let addrs = group
             .listening
@@ -606,6 +674,8 @@ const PROTO_WIDTH: u16 = 7;
 const STATE_WIDTH: u16 = 13;
 const PID_WIDTH: u16 = 9;
 const PROCESS_MIN_WIDTH: u16 = 12;
+/// PROCESS column in the Unix view: a full 15-character name plus a `(+N)` shared count.
+const UNIX_PROCESS_WIDTH: u16 = 21;
 
 /// Everything in a table row except the two address columns: borders (2), the `▸ ` selection
 /// marker (2), one space between each of the seven columns (6), and the other columns.
@@ -630,15 +700,18 @@ fn render_socket_table(
     snap: &UiSnapshot<'_>,
     table_state: &mut TableState,
 ) {
-    let header_cells = ["", "PROTO", "STATE", "LOCAL", "REMOTE", "PID", "PROCESS"]
-        .into_iter()
-        .map(|h| {
-            Cell::from(h).style(
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-        });
+    let headings: &[&str] = if snap.unix_view {
+        &["", "TYPE", "STATE", "PATH", "PID", "PROCESS"]
+    } else {
+        &["", "PROTO", "STATE", "LOCAL", "REMOTE", "PID", "PROCESS"]
+    };
+    let header_cells = headings.iter().copied().map(|h| {
+        Cell::from(h).style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    });
     let header = Row::new(header_cells).height(1);
 
     let rows = snap.sockets.iter().map(|sock| {
@@ -657,33 +730,70 @@ fn render_socket_table(
             (Cell::from(""), Style::default())
         };
 
-        Row::new(vec![
-            mark,
-            Cell::from(sock.proto),
-            Cell::from(display_state_for_proto(sock.proto, sock.state))
-                .style(state_style(sock.proto, &sock.state)),
-            Cell::from(format_socket_addr(sock.local_addr)),
-            Cell::from(format_socket_addr(sock.remote_addr)),
-            Cell::from(pid_str),
-            Cell::from(proc_name),
-        ])
-        .style(row_style)
+        let state = Cell::from(display_state_for_proto(sock.proto, sock.state))
+            .style(state_style(sock.proto, &sock.state));
+        let cells = if let Some(unix) = &sock.unix {
+            // Unnamed sockets (most client ends) have no path.
+            let path = match &unix.path {
+                Some(path) => Cell::from(path.as_str()),
+                None => Cell::from("-").style(Style::default().fg(Color::DarkGray)),
+            };
+            vec![
+                mark,
+                Cell::from(unix.kind.as_str()),
+                state,
+                path,
+                Cell::from(pid_str),
+                Cell::from(proc_name),
+            ]
+        } else {
+            vec![
+                mark,
+                Cell::from(sock.proto),
+                state,
+                Cell::from(format_socket_addr(sock.local_addr)),
+                Cell::from(format_socket_addr(sock.remote_addr)),
+                Cell::from(pid_str),
+                Cell::from(proc_name),
+            ]
+        };
+        Row::new(cells).style(row_style)
     });
 
-    let addr_width = fit_address_width(snap.addr_width, area.width);
-    let widths = [
-        Constraint::Length(NEW_MARK_WIDTH),
-        Constraint::Length(PROTO_WIDTH),
-        Constraint::Length(STATE_WIDTH),
-        Constraint::Length(addr_width),
-        Constraint::Length(addr_width),
-        Constraint::Length(PID_WIDTH),
-        Constraint::Min(PROCESS_MIN_WIDTH),
-    ];
+    let widths = if snap.unix_view {
+        // The path takes whatever the other columns leave; long paths are cut at the end.
+        vec![
+            Constraint::Length(NEW_MARK_WIDTH),
+            Constraint::Length(UNIX_KIND_WIDTH as u16),
+            Constraint::Length(STATE_WIDTH),
+            Constraint::Fill(1),
+            Constraint::Length(PID_WIDTH),
+            Constraint::Length(UNIX_PROCESS_WIDTH),
+        ]
+    } else {
+        let addr_width = fit_address_width(snap.addr_width, area.width);
+        vec![
+            Constraint::Length(NEW_MARK_WIDTH),
+            Constraint::Length(PROTO_WIDTH),
+            Constraint::Length(STATE_WIDTH),
+            Constraint::Length(addr_width),
+            Constraint::Length(addr_width),
+            Constraint::Length(PID_WIDTH),
+            Constraint::Min(PROCESS_MIN_WIDTH),
+        ]
+    };
 
     let table = Table::new(rows, widths)
         .header(header)
-        .block(Block::default().borders(Borders::ALL).title("Sockets"))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(if snap.unix_view {
+                    "Unix sockets"
+                } else {
+                    "Sockets"
+                }),
+        )
         .row_highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
@@ -703,6 +813,8 @@ enum GroupColumn {
     Listen,
     Established,
     Hosts,
+    /// Connected Unix sockets: `Established` under its Unix name.
+    Connected,
 }
 
 impl GroupColumn {
@@ -715,6 +827,7 @@ impl GroupColumn {
             Self::Listen => "LISTEN",
             Self::Established => "ESTAB",
             Self::Hosts => "HOSTS",
+            Self::Connected => "CONNECTED",
         }
     }
 
@@ -725,7 +838,7 @@ impl GroupColumn {
             Self::Tcp => group.tcp,
             Self::Udp => group.udp,
             Self::Listen => group.listen,
-            Self::Established => group.established,
+            Self::Established | Self::Connected => group.established,
             Self::Hosts => group.remote_hosts.len(),
         }
     }
@@ -743,7 +856,7 @@ const GROUP_NAME_WIDTH: u16 = 15;
 
 /// Picks the count columns that fit in a table `table_width` wide, so PIDs and process names are
 /// never cut off: TCP and UDP are dropped first, then HOSTS.
-fn group_columns(table_width: u16) -> Vec<GroupColumn> {
+fn group_columns(table_width: u16, unix_view: bool) -> Vec<GroupColumn> {
     use GroupColumn::*;
     // Borders (2) and the `▸ ` marker (2), plus the new-connection mark, PID, and PROCESS columns
     // with the gap after each of the first two.
@@ -755,14 +868,19 @@ fn group_columns(table_width: u16) -> Vec<GroupColumn> {
             .sum::<u16>()
             + fixed
     };
-    [
-        vec![Sockets, Tcp, Udp, Listen, Established, Hosts],
-        vec![Sockets, Listen, Established, Hosts],
-        vec![Sockets, Listen, Established],
-    ]
-    .into_iter()
-    .find(|cols| width(cols) <= table_width)
-    .unwrap_or_else(|| vec![Sockets])
+    let options = if unix_view {
+        vec![vec![Sockets, Listen, Connected], vec![Sockets, Listen]]
+    } else {
+        vec![
+            vec![Sockets, Tcp, Udp, Listen, Established, Hosts],
+            vec![Sockets, Listen, Established, Hosts],
+            vec![Sockets, Listen, Established],
+        ]
+    };
+    options
+        .into_iter()
+        .find(|cols| width(cols) <= table_width)
+        .unwrap_or_else(|| vec![Sockets])
 }
 
 /// Draws the `P` view: one row per process with its socket counts.
@@ -773,7 +891,7 @@ fn render_group_table(
     groups: &[ProcessGroup],
     table_state: &mut TableState,
 ) {
-    let columns = group_columns(area.width);
+    let columns = group_columns(area.width, snap.unix_view);
     let heading = Style::default()
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
@@ -966,10 +1084,11 @@ mod tests {
             local_addr: "[::ffff:192.168.1.42]:8443".parse().unwrap(),
             remote_addr: "[::ffff:10.0.0.15]:51514".parse().unwrap(),
             state: TcpState::Established,
-            uid: 1000,
+            uid: Some(1000),
             inode: 98765,
             tx_queue: 2048,
             rx_queue: 12,
+            unix: None,
         };
 
         // Two processes share the socket, as after a fork.
@@ -1014,6 +1133,7 @@ mod tests {
             owner_filter: None,
             no_color: false,
             notice: None,
+            unix_view: false,
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
@@ -1085,6 +1205,7 @@ mod tests {
             owner_filter: None,
             no_color: false,
             notice: None,
+            unix_view: false,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(200, 3)).unwrap();
@@ -1149,10 +1270,11 @@ mod tests {
             local_addr: "[2001:db8::5]:51514".parse().unwrap(),
             remote_addr: addr.parse().unwrap(),
             state: TcpState::Established,
-            uid: 1000,
+            uid: Some(1000),
             inode: 7,
             tx_queue: 0,
             rx_queue: 0,
+            unix: None,
         };
         let proc_map = HashMap::new();
         let user_names = HashMap::new();
@@ -1179,6 +1301,7 @@ mod tests {
             owner_filter: None,
             no_color: false,
             notice: None,
+            unix_view: false,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
@@ -1233,10 +1356,11 @@ mod tests {
             local_addr: format!("127.0.0.1:{port}").parse().unwrap(),
             remote_addr: "0.0.0.0:0".parse().unwrap(),
             state: TcpState::Listen,
-            uid: 0,
+            uid: Some(0),
             inode,
             tx_queue: 0,
             rx_queue: 0,
+            unix: None,
         };
         let sockets = [make(1000, 1), make(2000, 2)];
         let new = HashSet::from([socket_key(&sockets[1])]);
@@ -1265,6 +1389,7 @@ mod tests {
             owner_filter: None,
             no_color: false,
             notice: None,
+            unix_view: false,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(100, 6)).unwrap();
@@ -1314,10 +1439,11 @@ mod tests {
             local_addr: format!("10.0.0.2:{port}").parse().unwrap(),
             remote_addr: remote.parse().unwrap(),
             state,
-            uid: 1000,
+            uid: Some(1000),
             inode,
             tx_queue: 0,
             rx_queue: 0,
+            unix: None,
         };
         let sockets = [
             make(5000, "140.82.113.26:443", TcpState::Established, 1),
@@ -1359,6 +1485,7 @@ mod tests {
             owner_filter: None,
             no_color: false,
             notice: None,
+            unix_view: false,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
@@ -1397,19 +1524,25 @@ mod tests {
     fn process_table_drops_minor_columns_when_narrow() {
         use GroupColumn::*;
         assert_eq!(
-            group_columns(120),
+            group_columns(120, false),
             [Sockets, Tcp, Udp, Listen, Established, Hosts]
         );
         // Each step drops columns exactly when the next width no longer fits.
         assert_eq!(
-            group_columns(72),
+            group_columns(72, false),
             [Sockets, Tcp, Udp, Listen, Established, Hosts]
         );
-        assert_eq!(group_columns(71), [Sockets, Listen, Established, Hosts]);
-        assert_eq!(group_columns(62), [Sockets, Listen, Established, Hosts]);
-        assert_eq!(group_columns(61), [Sockets, Listen, Established]);
-        assert_eq!(group_columns(55), [Sockets, Listen, Established]);
-        assert_eq!(group_columns(54), [Sockets]);
+        assert_eq!(
+            group_columns(71, false),
+            [Sockets, Listen, Established, Hosts]
+        );
+        assert_eq!(
+            group_columns(62, false),
+            [Sockets, Listen, Established, Hosts]
+        );
+        assert_eq!(group_columns(61, false), [Sockets, Listen, Established]);
+        assert_eq!(group_columns(55, false), [Sockets, Listen, Established]);
+        assert_eq!(group_columns(54, false), [Sockets]);
     }
 
     /// Header fields with the given drop ranks, for testing [`fit_header_fields`].
@@ -1456,10 +1589,11 @@ mod tests {
             local_addr: "10.0.0.2:5000".parse().unwrap(),
             remote_addr: "1.1.1.1:443".parse().unwrap(),
             state: TcpState::Established,
-            uid: 1000,
+            uid: Some(1000),
             inode: 1,
             tx_queue: 0,
             rx_queue: 0,
+            unix: None,
         }];
         let proc_map: InodeMap = HashMap::new();
         let groups = group_by_process(&sockets, &proc_map);
@@ -1489,6 +1623,7 @@ mod tests {
                 owner_filter: None,
                 no_color: false,
                 notice: None,
+                unix_view: false,
             };
             let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
             terminal
@@ -1512,10 +1647,11 @@ mod tests {
             local_addr: "192.168.1.42:51514".parse().unwrap(),
             remote_addr: "10.0.0.15:443".parse().unwrap(),
             state: TcpState::Established,
-            uid: 1000,
+            uid: Some(1000),
             inode: 4242,
             tx_queue: 0,
             rx_queue: 0,
+            unix: None,
         };
         let proc_map = HashMap::new();
         let user_names = HashMap::new();
@@ -1545,6 +1681,7 @@ mod tests {
                 owner_filter: None,
                 no_color,
                 notice: Some("copied 10.0.0.15:443"),
+                unix_view: false,
             };
             let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
             let mut table_state = TableState::default();
@@ -1584,5 +1721,88 @@ mod tests {
             .map(|x| plain[(x, 1)].symbol().to_string())
             .collect();
         assert!(header.contains("LIVE | copied 10.0.0.15:443"), "{header}");
+    }
+
+    #[test]
+    fn unix_view_shows_type_path_and_unix_process_columns() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let sock = crate::net_sockets::parse_unix_line(
+            "0000000000000000: 00000002 00000000 00010000 0001 01 20112 /run/user/1000/bus",
+        )
+        .unwrap();
+        let mut proc_map = HashMap::new();
+        proc_map.insert(
+            20112,
+            vec![ProcessInfo {
+                pid: 900,
+                name: "dbus-broker".to_string(),
+                cmdline: None,
+            }],
+        );
+        let user_names = HashMap::new();
+        let new_sockets = HashSet::new();
+        let groups = crate::groups::group_by_process(std::slice::from_ref(&sock), &proc_map);
+
+        let render = |grouped: bool| {
+            let snap = UiSnapshot {
+                sockets: std::slice::from_ref(&sock),
+                proc_map: &proc_map,
+                user_names: &user_names,
+                interval_ms: 1000,
+                paused: false,
+                filter_label: "ALL",
+                proto_label: "UNIX",
+                sort_label: "DEFAULT",
+                search_query: "",
+                searching: false,
+                show_inspector: true,
+                selected_socket: (!grouped).then_some(&sock),
+                refresh_error: None,
+                addr_width: MIN_ADDR_WIDTH,
+                hidden_owner_hint: None,
+                as_root: false,
+                new_sockets: &new_sockets,
+                groups: grouped.then_some(groups.as_slice()),
+                selected_group: grouped.then(|| &groups[0]),
+                owner_filter: None,
+                no_color: false,
+                notice: None,
+                unix_view: true,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
+            let mut table_state = TableState::default();
+            table_state.select(Some(0));
+            terminal
+                .draw(|frame| {
+                    draw_ui(frame, &snap, &mut table_state);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let sockets = render(false);
+        assert!(sockets.contains("Unix sockets"), "{sockets}");
+        assert!(sockets.contains("TYPE"));
+        assert!(sockets.contains("PATH"));
+        assert!(!sockets.contains("REMOTE"));
+        assert!(sockets.contains("stream"));
+        assert!(sockets.contains("/run/user/1000/bus"));
+        assert!(sockets.contains("Type / State: unix stream  |  LISTEN"));
+        assert!(sockets.contains("Path:    /run/user/1000/bus"));
+
+        let processes = render(true);
+        assert!(processes.contains("CONNECTED"), "{processes}");
+        assert!(!processes.contains("TCP"));
+        assert!(processes.contains("Sockets: 1  |  LISTEN 1  CONNECTED 0"));
+        assert!(processes.contains("Listening: /run/user/1000/bus"));
     }
 }

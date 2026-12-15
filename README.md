@@ -20,6 +20,7 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **Shared Sockets:** When several processes hold the same socket (for example a forking server such as `nginx` or `sshd`), the table shows the lowest PID with a `(+N)` count, the inspector lists the others, and search matches any of them.
 * **Pause & Snapshot Modes:** Pause live polling (`Space`) to inspect a static view, set custom refresh intervals (`--interval-ms <ms>`), or print a single plain-text table and exit (`--once`).
 * **JSON Output for Scripts:** `--json` prints one snapshot as JSON and exits: every socket with its protocol, state, endpoints, user, inode, queue sizes, and all owning processes with their command lines, ready to pipe into `jq`.
+* **Unix Domain Sockets (`--proto unix`):** Press `p` until the header says `UNIX`, or start with `--proto unix`, to see the local sockets programs use to talk to each other (D-Bus, Wayland, PipeWire, Docker and the like) from `/proc/net/unix`. The table shows each socket's type (`stream`, `dgram`, `seqpacket`), state (`LISTEN`, `CONNECTED`, `UNCONN`), path, and owning process. Abstract names start with `@`; unnamed sockets, such as the client end of most connections, show `-`. Filters, search (by path), sorting (`s`: by path), the process view, the inspector, `--once`, and `--json` all work on them. They are a separate mode rather than part of `ALL` because a desktop typically has hundreds of them.
 * **Copy to Clipboard (`y` / `Y`):** `y` copies the selected socket's remote address (its local address for listening or unconnected sockets), `Y` its owner's PID. In the process view, `y` copies the PID and `Y` the full command line. It uses the terminal's own clipboard support (OSC 52), so it works over SSH with no extra tools; in tmux, enable it with `set -g set-clipboard on`.
 * **`NO_COLOR`:** Set the `NO_COLOR` environment variable to draw the interactive view without colour, following [no-color.org](https://no-color.org). The selected row is shown reversed instead.
 * **Man Page & Shell Completions:** `socktop(1)` and completions for bash, zsh, and fish come in every release archive.
@@ -30,7 +31,7 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 `socktop` is organized into eight focused modules:
 
 * **`src/main.rs`:** Parses CLI flags (`--once`, `--json`, the filter flags, `--interval-ms`, `--version`, `--help`), tracks newly opened connections, handles keyboard and mouse input, manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
-* **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
+* **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6,unix}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
 * **`src/proc_map.rs`:** Walks `/proc/<pid>/fd` to parse `socket:[<inode>]` symlinks and reads `/proc/<pid>/comm` and `/proc/<pid>/cmdline`, building an inode-to-owners lookup map (every `ProcessInfo` holding the socket, lowest PID first) while tolerating exiting or restricted processes.
 * **`src/users.rs`:** Detects whether `socktop` runs as root, and parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
 * **`src/groups.rs`:** Groups sockets by owning process for the `P` view and `--once --group`: per-process counts, listening addresses, and remote hosts.
@@ -108,6 +109,11 @@ cargo run -- --version
 * `user` is `null` when the UID has no entry in `/etc/passwd`; `cmdline` is `null` for kernel threads.
 * `hidden_owners` counts the listed sockets whose owner exists but could not be read because it belongs to another user; running with `sudo` reveals them.
 * `owners` lists every process holding the socket, lowest PID first, and is empty when the owner is hidden or the socket is kernel-held (such as `TIME-WAIT`).
+* Unix sockets (`--proto unix`) add `type` (`stream`, `dgram`, or `seqpacket`) and `path` (`null` when unnamed), and have `null` for `local`, `remote`, `tx_queue`, and `rx_queue`. Their `uid` and `user` come from the owning process, so they are `null` when the owner is hidden:
+
+  ```json
+  {"proto": "unix", "type": "stream", "path": "/run/user/1000/bus", "state": "LISTEN", "local": null, "remote": null, "uid": 1000, "user": "alice", "inode": 20112, "tx_queue": null, "rx_queue": null, "owners": [{"pid": 900, "name": "dbus-broker", "cmdline": null}]}
+  ```
 
 ```bash
 # Every listening TCP port and the program behind it
@@ -143,13 +149,13 @@ git push origin master v0.2.1
 | `g` or `Home` / `G` or `End` | Normal | Jump to the first / last row |
 | `/` | Normal | Enter live search mode |
 | `f` | Normal | Cycle socket state filter (adapted to active protocol filter) |
-| `p` | Normal | Cycle protocol filter (`ALL` -> `TCP` -> `UDP`) |
-| `s` | Sockets | Cycle sort mode (`DEFAULT` -> `LOCAL-PORT` -> `REMOTE-PORT` -> `PID`); the process view is always sorted by socket count |
+| `p` | Normal | Cycle protocol filter (`ALL` -> `TCP` -> `UDP` -> `UNIX`); `ALL` is every TCP and UDP socket |
+| `s` | Sockets | Cycle sort mode (`DEFAULT` -> `LOCAL-PORT` -> `REMOTE-PORT` -> `PID`; for Unix sockets `DEFAULT` -> `PATH` -> `PID`); the process view is always sorted by socket count |
 | `P` | Normal | Switch between one row per socket and one row per process |
 | `Enter` | Processes | List the selected process's sockets |
 | `Esc` | Normal | Go back to all sockets after `Enter` on a process |
 | `i` | Normal | Toggle the socket or process details inspector pane |
-| `y` | Normal | Copy the remote address (local for listening or unconnected sockets); in the process view, the PID |
+| `y` | Normal | Copy the remote address (local for listening or unconnected sockets), or a Unix socket's path; in the process view, the PID |
 | `Y` | Normal | Copy the owner's PID; in the process view, the full command line |
 | `Space` | Normal | Pause or resume `/proc` polling |
 | `Esc` | Normal | Clear active search query (when non-empty) |
@@ -164,3 +170,7 @@ git push origin master v0.2.1
 
 * **Linux `/proc` Requirement:** `socktop` relies on Linux's `/proc/net/*` and `/proc/<pid>/fd` pseudo-filesystems and is intended for Linux systems.
 * **Unmapped Sockets & Process Visibility:** Sockets without an active owning process (such as `TIME-WAIT` sockets) or sockets belonging to processes owned by other users show `-` in the table, and the inspector says which of the two it is, unless `socktop` runs with sufficient privileges (for example via `sudo` or appropriate capabilities).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

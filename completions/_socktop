@@ -6,8 +6,8 @@ _arguments \
   '--once[print one plain-text snapshot and exit]' \
   '(--group)--json[print one snapshot as JSON and exit]' \
   '(--json)--group[one row per process with its socket counts]' \
-  '--proto[show only these sockets]:protocol:(all tcp udp)' \
-  '--state[show only sockets in this state]:state:(all established listen close-wait time-wait unconn)' \
+  '--proto[show only these sockets]:protocol:(all tcp udp unix)' \
+  '--state[show only sockets in this state]:state:(all established connected listen close-wait time-wait unconn)' \
   '--search[show only sockets matching text]:text: ' \
   '--interval-ms[refresh interval of the interactive view]:milliseconds: ' \
   '(- *)'{-V,--version}'[show the version]' \

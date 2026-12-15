@@ -9,11 +9,11 @@ _socktop() {
 
     case "$prev" in
         --proto)
-            mapfile -t COMPREPLY < <(compgen -W "all tcp udp" -- "$cur")
+            mapfile -t COMPREPLY < <(compgen -W "all tcp udp unix" -- "$cur")
             return
             ;;
         --state)
-            mapfile -t COMPREPLY < <(compgen -W "all established listen close-wait time-wait unconn" -- "$cur")
+            mapfile -t COMPREPLY < <(compgen -W "all established connected listen close-wait time-wait unconn" -- "$cur")
             return
             ;;
         --search | --interval-ms)

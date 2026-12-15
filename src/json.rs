@@ -75,19 +75,48 @@ fn push_socket(
 ) {
     out.push_str("{\"proto\": ");
     push_string(out, sock.proto);
+    // Unix sockets have a type and path instead of IP endpoints and queue sizes.
+    if let Some(unix) = &sock.unix {
+        out.push_str(", \"type\": ");
+        push_string(out, unix.kind.as_str());
+        out.push_str(", \"path\": ");
+        push_optional_string(out, unix.path.as_deref());
+    }
     out.push_str(", \"state\": ");
     push_string(out, display_state_for_proto(sock.proto, sock.state));
-    out.push_str(", \"local\": ");
-    push_endpoint(out, sock.local_addr);
-    out.push_str(", \"remote\": ");
-    push_endpoint(out, sock.remote_addr);
-    let _ = write!(out, ", \"uid\": {}, \"user\": ", sock.uid);
-    push_optional_string(out, user_names.get(&sock.uid).map(String::as_str));
-    let _ = write!(
+    if sock.unix.is_some() {
+        out.push_str(", \"local\": null, \"remote\": null");
+    } else {
+        out.push_str(", \"local\": ");
+        push_endpoint(out, sock.local_addr);
+        out.push_str(", \"remote\": ");
+        push_endpoint(out, sock.remote_addr);
+    }
+    out.push_str(", \"uid\": ");
+    match sock.uid {
+        Some(uid) => {
+            let _ = write!(out, "{uid}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(", \"user\": ");
+    push_optional_string(
         out,
-        ", \"inode\": {}, \"tx_queue\": {}, \"rx_queue\": {}, \"owners\": [",
-        sock.inode, sock.tx_queue, sock.rx_queue
+        sock.uid
+            .and_then(|uid| user_names.get(&uid))
+            .map(String::as_str),
     );
+    let _ = write!(out, ", \"inode\": {}", sock.inode);
+    if sock.unix.is_some() {
+        out.push_str(", \"tx_queue\": null, \"rx_queue\": null");
+    } else {
+        let _ = write!(
+            out,
+            ", \"tx_queue\": {}, \"rx_queue\": {}",
+            sock.tx_queue, sock.rx_queue
+        );
+    }
+    out.push_str(", \"owners\": [");
     // Lowest PID first, matching the table; empty when the owner is hidden or kernel-held.
     let owners = proc_map
         .get(&sock.inode)
@@ -140,10 +169,11 @@ mod tests {
             local_addr: local.parse().unwrap(),
             remote_addr: remote.parse().unwrap(),
             state,
-            uid: 1000,
+            uid: Some(1000),
             inode: 42,
             tx_queue: 16,
             rx_queue: 0,
+            unix: None,
         }
     }
 
@@ -230,5 +260,20 @@ mod tests {
         assert!(lines[1].ends_with("},"));
         assert!(lines[2].ends_with('}'));
         assert_eq!(lines[3], "]}");
+    }
+
+    #[test]
+    fn unix_sockets_have_a_type_and_path_instead_of_endpoints() {
+        let entries = [crate::net_sockets::parse_unix_line(
+            "0000000000000000: 00000002 00000000 00010000 0001 01 20112 /run/user/1000/bus",
+        )
+        .unwrap()];
+        let json = format_sockets_json(&entries, &HashMap::new(), &HashMap::new());
+        assert!(
+            json.contains(
+                r#"{"proto": "unix", "type": "stream", "path": "/run/user/1000/bus", "state": "LISTEN", "local": null, "remote": null, "uid": null, "user": null, "inode": 20112, "tx_queue": null, "rx_queue": null, "owners": []}"#
+            ),
+            "{json}"
+        );
     }
 }

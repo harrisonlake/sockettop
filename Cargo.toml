@@ -1,7 +1,10 @@
 [package]
 name = "socktop"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
+description = "See every TCP and UDP socket on Linux and the process that owns it, live in your terminal"
+license = "MIT"
+repository = "https://github.com/harrisonlake/socktop"
 
 [dependencies]
 crossterm = "0.29.0"
