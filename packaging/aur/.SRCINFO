@@ -1,6 +1,6 @@
 pkgbase = sockettop-bin
 	pkgdesc = See every socket on Linux and the program behind it, live in your terminal
-	pkgver = 0.9.0
+	pkgver = 1.0.0
 	pkgrel = 1
 	url = https://github.com/harrisonlake/sockettop
 	arch = x86_64
@@ -10,11 +10,9 @@ pkgbase = sockettop-bin
 	conflicts = sockettop
 	options = !debug
 	options = !strip
-	source = LICENSE-0.9.0::https://raw.githubusercontent.com/harrisonlake/sockettop/v0.9.0/LICENSE
-	sha256sums = 73e8400d6f070647a89d7cc114f14c35d6024095da00284e38bc267bd28cc923
-	source_x86_64 = https://github.com/harrisonlake/sockettop/releases/download/v0.9.0/sockettop-v0.9.0-x86_64-linux.tar.gz
-	sha256sums_x86_64 = af5689931ce090a6bf80d14da9bb66d6732333ab4c75c125d3cf30c29b067287
-	source_aarch64 = https://github.com/harrisonlake/sockettop/releases/download/v0.9.0/sockettop-v0.9.0-aarch64-linux.tar.gz
-	sha256sums_aarch64 = 7d7f35203870a7c61f64172463d002e7721b5dcd9320f491556dbb78d707c07b
+	source_x86_64 = https://github.com/harrisonlake/sockettop/releases/download/v1.0.0/sockettop-v1.0.0-x86_64-linux.tar.gz
+	sha256sums_x86_64 = e876aecc5af1ecb6e88fa7b190abf9b9c319e9be72788b789fcd7141924dbd36
+	source_aarch64 = https://github.com/harrisonlake/sockettop/releases/download/v1.0.0/sockettop-v1.0.0-aarch64-linux.tar.gz
+	sha256sums_aarch64 = 01fe125c1756eb75b64060cf4ddaeefe478fc3a9430e9a75b569b56389c3a864
 
 pkgname = sockettop-bin

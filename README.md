@@ -67,10 +67,10 @@ sudo install -Dm644 completions/_sockettop /usr/share/zsh/site-functions/_socket
 sudo install -Dm644 completions/sockettop.fish /usr/share/fish/vendor_completions.d/sockettop.fish
 ```
 
-Or build from source, with Rust 1.88 or newer:
+Or build it from [crates.io](https://crates.io/crates/sockettop), with Rust 1.88 or newer:
 
 ```bash
-cargo install --git https://github.com/harrisonlake/sockettop
+cargo install sockettop
 ```
 
 ## Usage
