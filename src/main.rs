@@ -77,7 +77,7 @@ impl Default for CliConfig {
 
 /// Usage text printed by `--help` (stdout) and after invalid arguments (stderr).
 const USAGE: &str = "\
-usage: sockettop [--once | --json] [--group] [--numeric] [--resolve]
+usage: sockettop [--once | --json] [--group] [--numeric] [--resolve] [--no-color]
                [--proto <p>] [--state <s>] [--search <text>] [-d <seconds>]
 
   --once              print one plain-text snapshot to stdout and exit
@@ -86,6 +86,7 @@ usage: sockettop [--once | --json] [--group] [--numeric] [--resolve]
                       view; P switches views in the interactive view)
   -n, --numeric       show port numbers instead of service names (443, not https)
   -r, --resolve       show host names for remote addresses (sends them to your DNS server)
+  --no-color          draw the interactive view without colour, as NO_COLOR does (c switches)
   --proto <p>         show only all (TCP, UDP, raw), tcp, udp, raw, or unix sockets
   --state <s>         show only all, established, listen, close-wait, time-wait, or unconn sockets
                       (connected is the same as established, for unix sockets)
@@ -500,6 +501,7 @@ where
             "--group" => cfg.view.grouped = true,
             "--numeric" | "-n" => cfg.view.numeric = true,
             "--resolve" | "-r" => cfg.view.resolve = true,
+            "--no-color" => cfg.view.no_color = true,
             "-d" | "--delay" => {
                 let val = flag_value(&mut iter, arg.as_str())?;
                 cfg.interval_ms = parse_delay(&val)?;
@@ -935,6 +937,8 @@ struct ViewOptions {
     resolve: bool,
     /// Order of the process view (`s` there).
     group_sort: GroupSort,
+    /// Draws the interactive view without colour (`--no-color`, `c`); `NO_COLOR` does the same.
+    no_color: bool,
 }
 
 impl Default for ViewOptions {
@@ -951,6 +955,7 @@ impl Default for ViewOptions {
             hide_traffic: false,
             resolve: false,
             group_sort: GroupSort::Sockets,
+            no_color: false,
         }
     }
 }
@@ -1361,6 +1366,14 @@ mod tests {
             traffic: None,
             remote_host: None,
         }
+    }
+
+    #[test]
+    fn parses_no_color_flag() {
+        let cfg = parse_args(["sockettop", "--no-color"].map(String::from)).expect("valid");
+        assert!(cfg.view.no_color);
+        let cfg = parse_args(["sockettop"].map(String::from)).expect("valid");
+        assert!(!cfg.view.no_color);
     }
 
     #[test]

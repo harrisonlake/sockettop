@@ -65,7 +65,7 @@ pub struct UiSnapshot<'a> {
     pub selected_group: Option<&'a ProcessGroup>,
     /// Header label for the process the socket list is narrowed to (after `Enter` on a group).
     pub owner_filter: Option<&'a str>,
-    /// `true` when `NO_COLOR` is set: everything is drawn without colour.
+    /// `true` with `NO_COLOR`, `--no-color` or after `c`: everything is drawn without colour.
     pub no_color: bool,
     /// Short-lived message after an action, such as what `y` copied; shown after LIVE.
     pub notice: Option<&'a str>,
@@ -892,6 +892,16 @@ fn strip_colors(buf: &mut Buffer) {
     }
 }
 
+/// The selected row: white bold text on dark grey. The text colour is set rather than left to the
+/// terminal, whose own may be dark on a light theme and unreadable on the grey bar; coloured cells
+/// such as the state keep their colour.
+fn selected_row_style() -> Style {
+    Style::default()
+        .fg(Color::White)
+        .bg(Color::DarkGray)
+        .add_modifier(Modifier::BOLD)
+}
+
 /// Fixed widths of the table's other columns. The first holds the `●` marking new connections.
 const NEW_MARK_WIDTH: u16 = 1;
 const PROTO_WIDTH: u16 = 7;
@@ -1232,11 +1242,7 @@ fn render_socket_table(
                     "Sockets"
                 }),
         )
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
+        .row_highlight_style(selected_row_style())
         .highlight_symbol("▸ ");
 
     frame.render_stateful_widget(table, area, table_state);
@@ -1410,11 +1416,7 @@ fn render_group_table(
         .header(header)
         .column_spacing(GROUP_COLUMN_SPACING)
         .block(Block::default().borders(Borders::ALL).title("Processes"))
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
+        .row_highlight_style(selected_row_style())
         .highlight_symbol("▸ ");
 
     frame.render_stateful_widget(table, area, table_state);
@@ -1516,7 +1518,8 @@ fn render_footer(frame: &mut Frame, area: Rect, hints: &[Hint]) {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(hint.key, key_style));
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(hint.action, Style::default().fg(Color::Gray)));
+        // The terminal's own text colour, so the hints read on light and dark themes alike.
+        spans.push(Span::raw(hint.action));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -1541,6 +1544,7 @@ const HELP: &[(&str, &str)] = &[
     ("n", "service names (:https) or port numbers (:443)"),
     ("r", "host names for remote addresses (looked up via DNS)"),
     ("t", "show or hide live traffic"),
+    ("c", "colours on or off"),
     ("", "Act"),
     ("y", "copy the address, Unix path, or (processes) PID"),
     ("Y", "copy the PID, or (processes) the command line"),

@@ -1,0 +1,20 @@
+pkgbase = sockettop-bin
+	pkgdesc = See every socket on Linux and the program behind it, live in your terminal
+	pkgver = 0.9.0
+	pkgrel = 1
+	url = https://github.com/harrisonlake/sockettop
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	provides = sockettop
+	conflicts = sockettop
+	options = !debug
+	options = !strip
+	source = LICENSE-0.9.0::https://raw.githubusercontent.com/harrisonlake/sockettop/v0.9.0/LICENSE
+	sha256sums = 73e8400d6f070647a89d7cc114f14c35d6024095da00284e38bc267bd28cc923
+	source_x86_64 = https://github.com/harrisonlake/sockettop/releases/download/v0.9.0/sockettop-v0.9.0-x86_64-linux.tar.gz
+	sha256sums_x86_64 = af5689931ce090a6bf80d14da9bb66d6732333ab4c75c125d3cf30c29b067287
+	source_aarch64 = https://github.com/harrisonlake/sockettop/releases/download/v0.9.0/sockettop-v0.9.0-aarch64-linux.tar.gz
+	sha256sums_aarch64 = 7d7f35203870a7c61f64172463d002e7721b5dcd9320f491556dbb78d707c07b
+
+pkgname = sockettop-bin

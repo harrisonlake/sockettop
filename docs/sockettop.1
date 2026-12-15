@@ -1,4 +1,4 @@
-.TH SOCKETTOP 1 "2026-12-15" "sockettop 0.9.0" "User Commands"
+.TH SOCKETTOP 1 "2026-12-15" "sockettop 1.0.0" "User Commands"
 .SH NAME
 sockettop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the processes that own them
 .SH SYNOPSIS
@@ -7,6 +7,7 @@ sockettop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the pr
 .RB [ \-\-group ]
 .RB [ \-\-numeric ]
 .RB [ \-\-resolve ]
+.RB [ \-\-no\-color ]
 .RB [ \-\-proto
 .IR protocol ]
 .RB [ \-\-state
@@ -87,6 +88,13 @@ With
 and
 .BR \-\-json ,
 sockettop waits up to two seconds for the answers.
+.TP
+.B \-\-no\-color
+Draw the interactive view without colour, as
+.B NO_COLOR
+does. The selected row is shown reversed instead, and
+.B c
+switches colours back on.
 .TP
 .BI \-\-proto " protocol"
 Show only
@@ -208,6 +216,13 @@ the other end.
 Turn host names for remote addresses on or off; see
 .BR \-\-resolve .
 .TP
+.B c
+Switch colours off or on, whatever
+.B NO_COLOR
+or
+.B \-\-no\-color
+started with.
+.TP
 .B ?
 Show every key; any key closes it.
 .TP
@@ -228,7 +243,8 @@ SSH. Most terminals support it; in tmux, enable it with
 .SH ENVIRONMENT
 .TP
 .B NO_COLOR
-When set to a non-empty value, the interactive view uses no colour.
+When set to a non-empty value, the interactive view starts without colour, as with
+.BR \-\-no\-color .
 The selected row is shown reversed instead.
 .SH FILES
 .TP

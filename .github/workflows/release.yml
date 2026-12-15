@@ -1,7 +1,7 @@
 # Publishes a GitHub release when a version tag such as v0.2.1 is pushed.
 #
 # Builds a static (musl) binary for x86-64 and ARM64 Linux on native runners, packages each with
-# the man page and shell completions as sockettop-<tag>-<arch>-linux.tar.gz with a .sha256
+# the man page, shell completions and LICENSE as sockettop-<tag>-<arch>-linux.tar.gz with a .sha256
 # checksum, and creates the release. The release notes are the tag's annotation, so write them
 # when tagging:
 #
@@ -59,14 +59,15 @@ jobs:
           file "$bin" | grep -q 'static'
           test "$("$bin" --version)" = "sockettop ${GITHUB_REF_NAME#v}"
 
-      # The binary stays at the top of the archive; the man page and shell completions sit beside it.
+      # The binary stays at the top of the archive; the man page, shell completions and LICENSE sit
+      # beside it.
       - name: Package
         run: |
           name="sockettop-${GITHUB_REF_NAME}-${{ matrix.arch }}-linux.tar.gz"
           stage=$(mktemp -d)
-          cp target/${{ matrix.target }}/release/sockettop docs/sockettop.1 "$stage/"
+          cp target/${{ matrix.target }}/release/sockettop docs/sockettop.1 LICENSE "$stage/"
           cp -r completions "$stage/"
-          tar -czf "$name" -C "$stage" sockettop sockettop.1 completions
+          tar -czf "$name" -C "$stage" sockettop sockettop.1 LICENSE completions
           tar -tzf "$name"
           sha256sum "$name" > "$name.sha256"
           cat "$name.sha256"

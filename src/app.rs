@@ -129,7 +129,7 @@ impl App {
             last_tick: Instant::now(),
             launched: Instant::now(),
             as_root: users::running_as_root(),
-            no_color: no_color_requested(),
+            no_color: view.no_color || no_color_requested(),
             view,
         };
         app.rebuild();
@@ -433,6 +433,15 @@ impl App {
             KeyCode::Char('?') => self.show_help = true,
             // `t` shows or hides live traffic, for a calmer table.
             KeyCode::Char('t') => self.view.hide_traffic = !self.view.hide_traffic,
+            // `c` switches colours on and off, whatever `NO_COLOR` or `--no-color` started with.
+            KeyCode::Char('c') => {
+                self.no_color = !self.no_color;
+                self.set_notice(if self.no_color {
+                    "colours off"
+                } else {
+                    "colours on"
+                });
+            }
             // `r` turns host names for remote addresses on and off. Lookups go to the DNS
             // server, so they only start once asked for.
             KeyCode::Char('r') => {
@@ -713,5 +722,45 @@ mod tests {
         press(&mut app, KeyCode::Char('p'));
         assert_eq!(app.view.proto_filter, ProtoFilter::Udp);
         assert_eq!(app.row_count(), 1);
+    }
+
+    /// Whether any cell of a drawn frame has a colour.
+    fn draws_colour(app: &mut App) -> bool {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20))
+            .expect("test terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        terminal.backend().buffer().content.iter().any(|cell| {
+            cell.fg != ratatui::style::Color::Reset || cell.bg != ratatui::style::Color::Reset
+        })
+    }
+
+    #[test]
+    fn c_switches_colours_off_and_on() {
+        let mut app = app();
+        app.no_color = false;
+        assert!(draws_colour(&mut app));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.no_color);
+        assert!(!draws_colour(&mut app));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(!app.no_color);
+        assert!(draws_colour(&mut app));
+    }
+
+    #[test]
+    fn no_color_option_starts_without_colour() {
+        let view = ViewOptions {
+            no_color: true,
+            ..ViewOptions::default()
+        };
+        let app = App::with_snapshot(
+            Duration::from_secs(1),
+            view,
+            diag::TrafficMeter::default(),
+            Vec::new(),
+            InodeMap::default(),
+            HashMap::new(),
+        );
+        assert!(app.no_color);
     }
 }
