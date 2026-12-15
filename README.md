@@ -4,7 +4,7 @@
 
 A terminal-based network socket monitor for Linux built in Rust with `ratatui` and `crossterm`. `socktop` reads `/proc/net/{tcp,tcp6,udp,udp6}` and maps socket inodes to owning processes via `/proc/<pid>/fd`, offering an interactive terminal UI as well as one-shot snapshots as a plain-text table (`--once`) or JSON (`--json`).
 
-<img width="1920" height="1163" alt="socktop-preview" src="https://github.com/user-attachments/assets/60dc049a-66aa-4819-93d4-74a50ebcef0b" />
+<img width="1600" height="969" alt="socktop in a terminal: live TCP sockets with their state, addresses and owning process, and a details pane for the selected connection" src="docs/screenshot.webp" />
 
 ## Features
 
