@@ -30,6 +30,8 @@ pub struct ProcessGroup {
     pub tcp: usize,
     /// Number of UDP and UDP6 sockets.
     pub udp: usize,
+    /// Number of raw sockets.
+    pub raw: usize,
     /// Number of Unix domain sockets.
     pub unix: usize,
     /// Number of TCP and Unix sockets in `LISTEN`.
@@ -57,6 +59,7 @@ impl ProcessGroup {
             sockets: 0,
             tcp: 0,
             udp: 0,
+            raw: 0,
             unix: 0,
             listen: 0,
             established: 0,
@@ -119,6 +122,10 @@ pub fn group_by_process(sockets: &[SocketEntry], proc_map: &InodeMap) -> Vec<Pro
         }
         if sock.proto.starts_with("tcp") {
             group.tcp += 1;
+        } else if sock.proto.starts_with("raw") {
+            // Raw sockets have an IP protocol rather than a port: nothing more to count.
+            group.raw += 1;
+            continue;
         } else {
             group.udp += 1;
         }

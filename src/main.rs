@@ -9,6 +9,7 @@ mod groups;
 mod json;
 mod net_sockets;
 mod proc_map;
+mod services;
 mod ui;
 mod users;
 
@@ -31,9 +32,10 @@ use ratatui::widgets::TableState;
 
 use groups::{GroupKey, ProcessGroup, format_group_table, group_by_process};
 use net_sockets::{
-    SocketEntry, SocketKey, TcpState, address_column_width, display_ip, display_state_for_proto,
-    format_socket_addr, parse_proc_net_tcp, parse_proc_net_tcp6, parse_proc_net_udp,
-    parse_proc_net_udp6, parse_proc_net_unix, socket_key,
+    SocketEntry, SocketKey, TcpState, address_column_width_named, display_ip,
+    display_state_for_proto, format_socket_addr, parse_proc_net_raw, parse_proc_net_raw6,
+    parse_proc_net_tcp, parse_proc_net_tcp6, parse_proc_net_udp, parse_proc_net_udp6,
+    parse_proc_net_unix, socket_key,
 };
 use proc_map::{InodeMap, build_inode_map, count_hidden_owners, owner_label, primary_owner};
 use ui::{TableLayout, UiSnapshot, clicked_row, draw_ui};
@@ -72,23 +74,25 @@ impl Default for CliConfig {
 
 /// Usage text printed by `--help` (stdout) and after invalid arguments (stderr).
 const USAGE: &str = "\
-usage: socktop [--once | --json] [--group] [--proto <p>] [--state <s>] [--search <text>]
-               [--interval-ms <ms>]
+usage: socktop [--once | --json] [--group] [--numeric] [--proto <p>] [--state <s>]
+               [--search <text>] [--interval-ms <ms>]
 
   --once              print one plain-text snapshot to stdout and exit
   --json              print one snapshot as JSON to stdout and exit
   --group             one row per process with its socket counts (with --once, or the starting
                       view; P switches views in the interactive view)
-  --proto <p>         show only all (TCP and UDP), tcp, udp, or unix sockets
+  -n, --numeric       show port numbers instead of service names (443, not https)
+  --proto <p>         show only all (TCP, UDP, raw), tcp, udp, raw, or unix sockets
   --state <s>         show only all, established, listen, close-wait, time-wait, or unconn sockets
                       (connected is the same as established, for unix sockets)
-  --search <text>     show only sockets matching text: process, PID, address, port, protocol, or
-                      state; for unix sockets, path and type
+  --search <text>     show only sockets matching text: process, PID, address, port, service name,
+                      protocol, or state; for unix sockets, path and type
   --interval-ms <ms>  refresh interval for the interactive view (default 1000)
   -V, --version       show the version
   -h, --help          show this help
 
-In the interactive view the filters are where it starts; change them with f, p, and /.";
+In the interactive view the filters are where it starts; change them with f, p, and /.
+Press ? there for every key.";
 
 /// Filter mode applied to socket entries before rendering the TUI table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +138,9 @@ impl SocketFilter {
         match proto {
             ProtoFilter::All => true,
             ProtoFilter::Tcp => self != Self::Unconn,
-            ProtoFilter::Udp => matches!(self, Self::All | Self::Established | Self::Unconn),
+            ProtoFilter::Udp | ProtoFilter::Raw => {
+                matches!(self, Self::All | Self::Established | Self::Unconn)
+            }
             ProtoFilter::Unix => !matches!(self, Self::CloseWait | Self::TimeWait),
         }
     }
@@ -148,7 +154,7 @@ impl SocketFilter {
                 Self::Listen => Self::Unconn,
                 _ => Self::All,
             },
-            ProtoFilter::Udp => match self {
+            ProtoFilter::Udp | ProtoFilter::Raw => match self {
                 Self::All => Self::Unconn,
                 Self::Unconn => Self::All,
                 // If arriving from a TCP-only state filter, jump straight to `Unconn`.
@@ -168,7 +174,7 @@ impl SocketFilter {
     /// Normalizes `self` when switching protocols so stale TCP-only states do not linger in UDP mode.
     fn sanitize_for_proto(self, proto: ProtoFilter) -> Self {
         match proto {
-            ProtoFilter::Udp => match self {
+            ProtoFilter::Udp | ProtoFilter::Raw => match self {
                 Self::All | Self::Unconn | Self::Established => self,
                 // Drop TCP-only states (such as `LISTEN` or `TIME-WAIT`) when restricting to UDP.
                 _ => Self::All,
@@ -207,46 +213,50 @@ impl SocketFilter {
         match self {
             Self::All => true,
             Self::Established => entry.state == TcpState::Established,
-            // Kernel `LISTEN` applies to TCP sockets; UDP sockets are connectionless.
-            Self::Listen => {
-                entry.proto != "udp" && entry.proto != "udp6" && entry.state == TcpState::Listen
-            }
-            Self::CloseWait => {
-                !matches!(entry.proto, "udp" | "udp6") && entry.state == TcpState::CloseWait
-            }
-            Self::TimeWait => {
-                !matches!(entry.proto, "udp" | "udp6") && entry.state == TcpState::TimeWait
-            }
+            // Kernel `LISTEN` applies to TCP (and Unix) sockets; UDP and raw sockets are
+            // connectionless.
+            Self::Listen => !connectionless(entry.proto) && entry.state == TcpState::Listen,
+            Self::CloseWait => !connectionless(entry.proto) && entry.state == TcpState::CloseWait,
+            Self::TimeWait => !connectionless(entry.proto) && entry.state == TcpState::TimeWait,
             // UDP sockets report unconnected state using kernel code `07` (`TcpState::Close`);
             // unconnected Unix sockets are parsed into the same state.
             Self::Unconn => {
-                matches!(entry.proto, "udp" | "udp6" | "unix") && entry.state == TcpState::Close
+                (connectionless(entry.proto) || entry.proto == "unix")
+                    && entry.state == TcpState::Close
             }
         }
     }
 }
 
+/// `true` for UDP and raw sockets, which never listen or go through TCP's closing states.
+fn connectionless(proto: &str) -> bool {
+    matches!(proto, "udp" | "udp6" | "raw" | "raw6")
+}
+
 /// Protocol filter applied across IPv4 and IPv6 socket tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProtoFilter {
-    /// Shows every TCP and UDP socket (`tcp`, `tcp6`, `udp`, `udp6`). Unix sockets are left out:
+    /// Shows every TCP, UDP, and raw socket. Unix sockets are left out:
     /// a desktop has hundreds, which would bury the network connections.
     All,
     /// Shows only TCP sockets (`tcp` and `tcp6`).
     Tcp,
     /// Shows only UDP sockets (`udp` and `udp6`).
     Udp,
+    /// Shows only raw sockets (`raw` and `raw6`), such as those `ping` and DHCP clients use.
+    Raw,
     /// Shows only Unix domain sockets, with their own table columns.
     Unix,
 }
 
 impl ProtoFilter {
-    /// Parses a `--proto` value, ignoring case: `all`, `tcp`, `udp`, or `unix`.
+    /// Parses a `--proto` value, ignoring case: `all`, `tcp`, `udp`, `raw`, or `unix`.
     fn from_cli(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
             "all" => Some(Self::All),
             "tcp" => Some(Self::Tcp),
             "udp" => Some(Self::Udp),
+            "raw" => Some(Self::Raw),
             "unix" => Some(Self::Unix),
             _ => None,
         }
@@ -257,7 +267,8 @@ impl ProtoFilter {
         match self {
             Self::All => Self::Tcp,
             Self::Tcp => Self::Udp,
-            Self::Udp => Self::Unix,
+            Self::Udp => Self::Raw,
+            Self::Raw => Self::Unix,
             Self::Unix => Self::All,
         }
     }
@@ -268,6 +279,7 @@ impl ProtoFilter {
             Self::All => "ALL",
             Self::Tcp => "TCP",
             Self::Udp => "UDP",
+            Self::Raw => "RAW",
             Self::Unix => "UNIX",
         }
     }
@@ -278,6 +290,7 @@ impl ProtoFilter {
             Self::All => entry.unix.is_none(),
             Self::Tcp => matches!(entry.proto, "tcp" | "tcp6"),
             Self::Udp => matches!(entry.proto, "udp" | "udp6"),
+            Self::Raw => matches!(entry.proto, "raw" | "raw6"),
             Self::Unix => entry.unix.is_some(),
         }
     }
@@ -402,6 +415,14 @@ fn load_all_sockets() -> io::Result<Vec<SocketEntry>> {
             parser: parse_proc_net_udp6,
         },
         SocketSource {
+            path: "/proc/net/raw",
+            parser: parse_proc_net_raw,
+        },
+        SocketSource {
+            path: "/proc/net/raw6",
+            parser: parse_proc_net_raw6,
+        },
+        SocketSource {
             path: "/proc/net/unix",
             parser: parse_proc_net_unix,
         },
@@ -436,20 +457,21 @@ where
             "--proto" => {
                 let val = flag_value(&mut iter, "--proto")?;
                 cfg.view.proto_filter = ProtoFilter::from_cli(&val).ok_or_else(|| {
-                    format!("invalid --proto value '{val}': expected all, tcp, or udp")
+                    format!("invalid --proto value '{val}': expected all, tcp, udp, raw, or unix")
                 })?;
             }
             "--state" => {
                 let val = flag_value(&mut iter, "--state")?;
                 cfg.view.state_filter = SocketFilter::from_cli(&val).ok_or_else(|| {
                     format!(
-                        "invalid --state value '{val}': expected all, established, listen, \
-                         close-wait, time-wait, or unconn"
+                        "invalid --state value '{val}': expected all, established, connected, \
+                         listen, close-wait, time-wait, or unconn"
                     )
                 })?;
             }
             "--search" => cfg.view.search_query = flag_value(&mut iter, "--search")?,
             "--group" => cfg.view.grouped = true,
+            "--numeric" | "-n" => cfg.view.numeric = true,
             "--interval-ms" => {
                 let val = flag_value(&mut iter, "--interval-ms")?;
                 let parsed = val
@@ -504,9 +526,13 @@ fn flag_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 }
 
 /// Formats active sockets and matched process names into a plain-text table for `--once`.
-fn format_socket_table(sockets: &[SocketEntry], proc_map: &InodeMap) -> String {
+fn format_socket_table(
+    sockets: &[SocketEntry],
+    proc_map: &InodeMap,
+    names: Option<&services::ServiceNames>,
+) -> String {
     // Size the address columns to the widest address so longer IPv6 rows stay aligned.
-    let w = address_column_width(sockets);
+    let w = address_column_width_named(sockets, names);
     let mut out = String::new();
     out.push_str(&format!(
         "{:<6} {:<12} {:<w$} {:<w$} {:<8} {}\n",
@@ -525,8 +551,8 @@ fn format_socket_table(sockets: &[SocketEntry], proc_map: &InodeMap) -> String {
             "{:<6} {:<12} {:<w$} {:<w$} {:<8} {}\n",
             sock.proto,
             display_state_for_proto(sock.proto, sock.state),
-            format_socket_addr(sock.local_addr),
-            format_socket_addr(sock.remote_addr),
+            services::format_addr(names, sock.proto, sock.local_addr),
+            services::format_addr(names, sock.proto, sock.remote_addr),
             pid_str,
             proc_name,
         ));
@@ -662,7 +688,8 @@ fn print_once(view: &ViewOptions) -> io::Result<()> {
     } else if view.proto_filter == ProtoFilter::Unix {
         format_unix_table(&sockets, &proc_map)
     } else {
-        format_socket_table(&sockets, &proc_map)
+        let names = (!view.numeric).then(services::system);
+        format_socket_table(&sockets, &proc_map, names)
     };
 
     // Lock stdout for a single buffered write and flush before exiting.
@@ -676,7 +703,8 @@ fn print_json(view: &ViewOptions) -> io::Result<()> {
     let (all_sockets, proc_map) = load_snapshot()?;
     let sockets = filtered_snapshot(&all_sockets, &proc_map, view);
     let user_names = users::load_user_names(Path::new("/etc/passwd"));
-    let rendered = json::format_sockets_json(&sockets, &proc_map, &user_names);
+    let names = (!view.numeric).then(services::system);
+    let rendered = json::format_sockets_json(&sockets, &proc_map, &user_names, names);
 
     let mut stdout = io::stdout().lock();
     write!(stdout, "{rendered}")?;
@@ -793,8 +821,16 @@ fn matches_search(entry: &SocketEntry, proc_map: &InodeMap, query: &str) -> bool
     let local_port = entry.local_addr.port().to_string();
     let remote_port = entry.remote_addr.port().to_string();
 
+    // Service names, such as `https` for port 443, whether or not the table shows them.
+    let names = services::system();
+    let service_match = [entry.local_addr.port(), entry.remote_addr.port()]
+        .into_iter()
+        .filter_map(|port| names.name(entry.proto, port))
+        .any(|name| name.to_ascii_lowercase().contains(&needle));
+
     // Match exact port numbers so e.g. `"80"` does not falsely match port `"8080"`.
     proc_match
+        || service_match
         || local_ip.contains(&needle)
         || remote_ip.contains(&needle)
         || local_port == needle
@@ -837,6 +873,8 @@ struct ViewOptions {
     grouped: bool,
     /// Narrows the socket list to one process's sockets (`Enter` on a process; `Esc` clears).
     owner_filter: Option<GroupKey>,
+    /// Shows port numbers instead of service names (`n`, `--numeric`).
+    numeric: bool,
 }
 
 impl Default for ViewOptions {
@@ -849,6 +887,7 @@ impl Default for ViewOptions {
             sort_mode: SortMode::None,
             grouped: false,
             owner_filter: None,
+            numeric: false,
         }
     }
 }
@@ -1042,6 +1081,8 @@ fn event_loop(
     let mut last_tick = Instant::now();
     let mut table_state = TableState::default();
     let mut show_inspector = false;
+    // The `?` key list, drawn over the table; any key closes it.
+    let mut show_help = false;
     // Message from the most recent failed refresh; cleared by the next successful one.
     let mut refresh_error: Option<String> = None;
     // Loaded once: local accounts rarely change while socktop is open.
@@ -1050,7 +1091,8 @@ fn event_loop(
     let mut table_layout = TableLayout::default();
     // Address column width: only ever grows, so columns don't jump sideways each refresh as
     // connections open and close. Measured over all sockets, so filtering doesn't change it.
-    let mut addr_width = address_column_width(&all_sockets);
+    let names = |view: &ViewOptions| (!view.numeric).then(services::system);
+    let mut addr_width = address_column_width_named(&all_sockets, names(&view));
     // For the brief hidden-owners hint and the inspector's explanation of `-` rows.
     let launched = Instant::now();
     let as_root = users::running_as_root();
@@ -1124,6 +1166,8 @@ fn event_loop(
                 no_color,
                 notice: notice.as_ref().map(|(text, _)| text.as_str()),
                 unix_view: view.proto_filter == ProtoFilter::Unix,
+                services: names(&view),
+                show_help,
             };
             table_layout = draw_ui(frame, &snap, &mut table_state);
         })?;
@@ -1150,7 +1194,15 @@ fn event_loop(
         };
 
         // The scroll wheel moves the selection; a left click selects the row under the pointer.
-        if let Some(Event::Mouse(mouse)) = event {
+        // A click closes the help overlay instead of selecting the row underneath it.
+        if show_help
+            && let Some(Event::Mouse(mouse)) = event
+            && let MouseEventKind::Down(_) = mouse.kind
+        {
+            show_help = false;
+        } else if let Some(Event::Mouse(mouse)) = event
+            && !show_help
+        {
             match mouse.kind {
                 MouseEventKind::ScrollDown => {
                     move_selection(&mut table_state, row_count, MOUSE_SCROLL_ROWS);
@@ -1181,7 +1233,10 @@ fn event_loop(
             // Where the cursor goes after switching between the socket and process views.
             let mut reselect: Option<Reselect> = None;
 
-            if searching {
+            if show_help {
+                // Any key closes the help overlay, and does nothing else.
+                show_help = false;
+            } else if searching {
                 // Route keystrokes to search input editing while `/` search mode is active.
                 match key.code {
                     KeyCode::Esc => {
@@ -1311,6 +1366,13 @@ fn event_loop(
                     KeyCode::Char('i') => {
                         show_inspector = !show_inspector;
                     }
+                    // `n` switches between service names (`:https`) and port numbers (`:443`).
+                    KeyCode::Char('n') => {
+                        view.numeric = !view.numeric;
+                        addr_width =
+                            addr_width.max(address_column_width_named(&all_sockets, names(&view)));
+                    }
+                    KeyCode::Char('?') => show_help = true,
                     // `y` copies the address (or PID in the process view), `Y` the PID (or
                     // command line), through the terminal's clipboard support (OSC 52).
                     KeyCode::Char(c @ ('y' | 'Y')) => {
@@ -1365,7 +1427,8 @@ fn event_loop(
                         all_sockets = sockets;
                         proc_map = map;
                         refresh_error = None;
-                        addr_width = addr_width.max(address_column_width(&all_sockets));
+                        addr_width =
+                            addr_width.max(address_column_width_named(&all_sockets, names(&view)));
                         new_sockets.update(&all_sockets, Instant::now());
                         rebuild_view(
                             &all_sockets,
@@ -1678,7 +1741,10 @@ mod tests {
     #[test]
     fn rejects_bad_or_impossible_filters() {
         let err = parse_args(args(&["--proto", "sctp"])).unwrap_err();
-        assert!(err.contains("expected all, tcp, or udp"), "{err}");
+        assert!(
+            err.contains("expected all, tcp, udp, raw, or unix"),
+            "{err}"
+        );
         let err = parse_args(args(&["--state", "open"])).unwrap_err();
         assert!(err.contains("invalid --state value 'open'"), "{err}");
         assert!(
@@ -1820,7 +1886,7 @@ mod tests {
         v6.remote_addr = "[2a00:1450:4009:81f::200e]:443".parse().unwrap();
         let v4 = sample_socket(8080, TcpState::Listen, 2);
 
-        let table = format_socket_table(&[v6, v4], &HashMap::new());
+        let table = format_socket_table(&[v6, v4], &HashMap::new(), None);
         let lines: Vec<&str> = table.lines().collect();
 
         // The PID column starts at the same position in the header and in both rows.
@@ -1845,7 +1911,7 @@ mod tests {
             }],
         );
 
-        let table = format_socket_table(&sockets, &map);
+        let table = format_socket_table(&sockets, &map, None);
         assert!(table.contains("LISTEN"));
         assert!(table.contains("127.0.0.1:8080"));
         assert!(table.contains("1200"));
@@ -2262,7 +2328,8 @@ mod tests {
         assert_eq!(shown(ProtoFilter::Unix, SocketFilter::All), [2, 3]);
         assert_eq!(shown(ProtoFilter::Unix, SocketFilter::Listen), [2]);
         assert_eq!(shown(ProtoFilter::Unix, SocketFilter::Established), [3]);
-        assert_eq!(ProtoFilter::Udp.next(), ProtoFilter::Unix);
+        assert_eq!(ProtoFilter::Udp.next(), ProtoFilter::Raw);
+        assert_eq!(ProtoFilter::Raw.next(), ProtoFilter::Unix);
         assert_eq!(ProtoFilter::Unix.next(), ProtoFilter::All);
 
         // `f` cycles the states Unix sockets can be in, named as they are.
@@ -2324,5 +2391,36 @@ mod tests {
             "stream    LISTEN        -        -       /run/user/1000/bus"
         );
         assert_eq!(lines[3], "stream    CONNECTED     -        -       -");
+    }
+
+    #[test]
+    fn raw_sockets_join_all_and_have_their_own_mode() {
+        let data = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n   18: 00000000000000000000000000000000:003A 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 27708 2 0000000074f46192 0\n";
+        let path = std::env::temp_dir().join(format!("socktop-raw6-{}", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        let raw = parse_proc_net_raw6(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].proto, "raw6");
+        // The "port" of a raw socket is the IP protocol: 58 is ICMPv6.
+        assert_eq!(raw[0].local_addr.port(), 58);
+        assert_eq!(display_state_for_proto("raw6", raw[0].state), "UNCONN");
+
+        let tcp = sample_socket(443, TcpState::Established, 1);
+        let sockets = [tcp, raw[0].clone()];
+        let map = InodeMap::new();
+        let shown = |proto, state| apply_filters(&sockets, &map, state, proto, "").len();
+        assert_eq!(shown(ProtoFilter::All, SocketFilter::All), 2);
+        assert_eq!(shown(ProtoFilter::Raw, SocketFilter::All), 1);
+        assert_eq!(shown(ProtoFilter::Raw, SocketFilter::Unconn), 1);
+        assert_eq!(shown(ProtoFilter::Raw, SocketFilter::Listen), 0);
+        assert!(
+            parse_args(["socktop", "--proto", "raw", "--state", "listen"].map(String::from))
+                .is_err()
+        );
+
+        // Raw sockets count separately in the process view, not as UDP.
+        let groups = group_by_process(&sockets, &map);
+        assert_eq!((groups[0].tcp, groups[0].udp, groups[0].raw), (1, 0, 1));
     }
 }

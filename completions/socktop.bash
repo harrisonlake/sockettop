@@ -9,7 +9,7 @@ _socktop() {
 
     case "$prev" in
         --proto)
-            mapfile -t COMPREPLY < <(compgen -W "all tcp udp unix" -- "$cur")
+            mapfile -t COMPREPLY < <(compgen -W "all tcp udp raw unix" -- "$cur")
             return
             ;;
         --state)
@@ -22,7 +22,7 @@ _socktop() {
             ;;
     esac
 
-    mapfile -t COMPREPLY < <(compgen -W "--once --json --group --proto --state --search --interval-ms --version --help -V -h" -- "$cur")
+    mapfile -t COMPREPLY < <(compgen -W "--once --json --group --numeric --proto --state --search --interval-ms --version --help -n -V -h" -- "$cur")
 }
 
 complete -F _socktop socktop

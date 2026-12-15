@@ -1,10 +1,11 @@
-.TH SOCKTOP 1 "2026-12-15" "socktop 0.5.0" "User Commands"
+.TH SOCKTOP 1 "2026-12-15" "socktop 0.6.0" "User Commands"
 .SH NAME
-socktop \- live view of the TCP, UDP and Unix sockets on Linux and the processes that own them
+socktop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the processes that own them
 .SH SYNOPSIS
 .B socktop
 .RB [ \-\-once " | " \-\-json ]
 .RB [ \-\-group ]
+.RB [ \-\-numeric ]
 .RB [ \-\-proto
 .IR protocol ]
 .RB [ \-\-state
@@ -21,8 +22,14 @@ socktop \- live view of the TCP, UDP and Unix sockets on Linux and the processes
 .BR \-h " | " \-\-help
 .SH DESCRIPTION
 .B socktop
-lists every TCP and UDP socket on the machine, IPv4 and IPv6, with its state, local and remote
-address, and the process that owns it, refreshed live in the terminal.
+lists every TCP, UDP and raw socket on the machine, IPv4 and IPv6, with its state, local and
+remote address, and the process that owns it, refreshed live in the terminal.
+Ports are shown by their service names from
+.IR /etc/services ,
+such as
+.B https
+for 443; ports from the kernel's ephemeral range, used for outgoing connections, keep their
+numbers.
 Unix domain sockets have their own mode
 .RB ( "\-\-proto unix" ,
 or the
@@ -59,12 +66,19 @@ With
 .BR \-\-once ,
 prints that table; otherwise the interactive view starts in it.
 .TP
+.BR \-n ", " \-\-numeric
+Show port numbers instead of service names.
+.TP
 .BI \-\-proto " protocol"
 Show only
 .B all
-(every TCP and UDP socket),
+(every TCP, UDP and raw socket),
 .BR tcp ,
 .BR udp ,
+.B raw
+(such as ICMP for
+.BR ping ;
+the port column shows the IP protocol),
 or
 .B unix
 sockets.
@@ -81,14 +95,15 @@ Show only sockets in one state:
 .BR time\-wait ,
 or
 .B unconn
-(unconnected UDP or Unix).
+(unconnected UDP, raw or Unix).
 For Unix sockets,
 .B connected
 is the same as
 .BR established .
 .TP
 .BI \-\-search " text"
-Show only sockets whose process, PID, address, port, protocol, or state contains
+Show only sockets whose process, PID, address, port, service name, protocol, or state
+contains
 .IR text ,
 ignoring case.
 Unix sockets match on their path and type instead of addresses and ports.
@@ -128,7 +143,7 @@ clears it.
 Cycle the state filter.
 .TP
 .B p
-Cycle the protocol filter: all (TCP and UDP), TCP, UDP, Unix.
+Cycle the protocol filter: all (TCP, UDP and raw), TCP, UDP, raw, Unix.
 .TP
 .B s
 Cycle the sort order of the socket view: default, local port, remote port, PID.
@@ -152,6 +167,12 @@ socket's path, or in the process view the PID.
 .B Y
 Copy the selected socket's owner PID, or in the process view the full command line.
 .TP
+.B n
+Switch between service names and port numbers.
+.TP
+.B ?
+Show every key; any key closes it.
+.TP
 .B Space
 Pause or resume refreshing.
 .TP
@@ -173,8 +194,11 @@ When set to a non-empty value, the interactive view uses no colour.
 The selected row is shown reversed instead.
 .SH FILES
 .TP
-.IR /proc/net/tcp ", " /proc/net/tcp6 ", " /proc/net/udp ", " /proc/net/udp6 ", " /proc/net/unix
+.IR /proc/net/tcp ", " /proc/net/tcp6 ", " /proc/net/udp ", " /proc/net/udp6 ", " /proc/net/raw ", " /proc/net/raw6 ", " /proc/net/unix
 The kernel's socket tables.
+.TP
+.IR /etc/services ", " /etc/protocols
+Names for ports and for the IP protocols of raw sockets.
 .TP
 .I /proc/<pid>/fd
 Which process holds which socket.
@@ -224,6 +248,7 @@ Listening Unix sockets and their paths:
 .BR netstat (8),
 .BR lsof (8),
 .BR proc (5),
+.BR services (5),
 .BR unix (7)
 .PP
 https://github.com/harrisonlake/socktop

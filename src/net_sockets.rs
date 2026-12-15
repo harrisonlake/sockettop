@@ -1,4 +1,4 @@
-//! Parses Linux `/proc/net/{tcp,tcp6,udp,udp6,unix}` socket tables into typed entries.
+//! Parses Linux `/proc/net/{tcp,tcp6,udp,udp6,raw,raw6,unix}` socket tables into typed entries.
 //!
 //! Keeps IPv4 and IPv6 hex decoding and UDP state formatting isolated here so the
 //! TUI and process mapper work with standard `std::net::SocketAddr` values. Unix domain
@@ -8,6 +8,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
+
+use crate::services::{ServiceNames, format_addr};
 
 /// Returns the IP address as shown in the table: IPv4-mapped IPv6 (`::ffff:a.b.c.d`) becomes
 /// plain IPv4.
@@ -44,12 +46,20 @@ pub const MAX_ADDR_WIDTH: usize = 47;
 
 /// Returns the address column width that fits every local and remote endpoint in `sockets`,
 /// as displayed by [`format_socket_addr`], within [`MIN_ADDR_WIDTH`]..=[`MAX_ADDR_WIDTH`].
+#[cfg(test)]
 pub fn address_column_width(sockets: &[SocketEntry]) -> usize {
+    address_column_width_named(sockets, None)
+}
+
+/// [`address_column_width`] for addresses shown with service names from `names`, when set.
+pub fn address_column_width_named(sockets: &[SocketEntry], names: Option<&ServiceNames>) -> usize {
     sockets
         .iter()
         .filter(|sock| sock.unix.is_none())
-        .flat_map(|sock| [sock.local_addr, sock.remote_addr])
-        .map(|addr| format_socket_addr(addr).chars().count())
+        .flat_map(|sock| {
+            [sock.local_addr, sock.remote_addr].map(|addr| format_addr(names, sock.proto, addr))
+        })
+        .map(|addr| addr.chars().count())
         .max()
         .unwrap_or(0)
         .clamp(MIN_ADDR_WIDTH, MAX_ADDR_WIDTH)
@@ -127,10 +137,11 @@ impl TcpState {
     }
 }
 
-/// Parsed representation of a single socket row from `/proc/net/{tcp,tcp6,udp,udp6,unix}`.
+/// Parsed representation of a single socket row from `/proc/net/*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketEntry {
-    /// Protocol label displayed in tables (`"tcp"`, `"tcp6"`, `"udp"`, `"udp6"`, or `"unix"`).
+    /// Protocol label displayed in tables (`"tcp"`, `"tcp6"`, `"udp"`, `"udp6"`, `"raw"`, `"raw6"`,
+    /// or `"unix"`).
     pub proto: &'static str,
     /// Local IP address and port; `0.0.0.0:0` for Unix sockets, which have none.
     pub local_addr: SocketAddr,
@@ -286,7 +297,7 @@ fn parse_ipv6_endpoint(token: &str) -> Result<SocketAddr, String> {
     Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)))
 }
 
-/// Parses a single non-header line from `/proc/net/{tcp,tcp6,udp,udp6}`.
+/// Parses a single non-header line from `/proc/net/{tcp,tcp6,udp,udp6,raw,raw6}`.
 fn parse_socket_line(
     line: &str,
     proto: &'static str,
@@ -371,6 +382,19 @@ pub fn parse_proc_net_udp(path: &Path) -> io::Result<Vec<SocketEntry>> {
     // Stream IPv4 UDP rows using the shared `/proc/net` line parser.
     let file = File::open(path)?;
     parse_tcp_reader(BufReader::new(file), "udp", parse_ipv4_endpoint)
+}
+
+/// Parses IPv4 raw sockets from `/proc/net/raw`. The "port" of a raw socket is the IP protocol
+/// it receives, such as `1` for ICMP.
+pub fn parse_proc_net_raw(path: &Path) -> io::Result<Vec<SocketEntry>> {
+    let file = File::open(path)?;
+    parse_tcp_reader(BufReader::new(file), "raw", parse_ipv4_endpoint)
+}
+
+/// Parses IPv6 raw sockets from `/proc/net/raw6`, such as ICMPv6 (protocol `58`).
+pub fn parse_proc_net_raw6(path: &Path) -> io::Result<Vec<SocketEntry>> {
+    let file = File::open(path)?;
+    parse_tcp_reader(BufReader::new(file), "raw6", parse_ipv6_endpoint)
 }
 
 /// Parses IPv6 UDP sockets from `/proc/net/udp6` (or a mock file in tests).
@@ -476,8 +500,8 @@ pub fn display_state_for_proto(proto: &str, state: TcpState) -> &'static str {
             other => other.as_str(),
         };
     }
-    // UDP sockets report kernel state `07` (`TCP_CLOSE`) for unconnected sockets; show `UNCONN` instead.
-    if matches!(proto, "udp" | "udp6") {
+    // UDP and raw sockets report kernel state `07` (`TCP_CLOSE`) when unconnected; show `UNCONN`.
+    if matches!(proto, "udp" | "udp6" | "raw" | "raw6") {
         match state {
             TcpState::Close => "UNCONN",
             TcpState::Established => "ESTABLISHED",

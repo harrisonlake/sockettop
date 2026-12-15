@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! {"hidden_owners": 0, "sockets": [
-//!   {"proto": "tcp", "state": "LISTEN", "local": {"address": "127.0.0.1", "port": 631}, ...},
+//!   {"proto": "tcp", "state": "LISTEN", "local": {"address": "127.0.0.1", "port": 631, "service": "ipp"}, ...},
 //!   ...
 //! ]}
 //! ```
@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 
 use crate::net_sockets::{SocketEntry, display_ip, display_state_for_proto};
 use crate::proc_map::{InodeMap, ProcessInfo, count_hidden_owners};
+use crate::services::ServiceNames;
 
 /// Appends `value` to `out` as a quoted JSON string, escaping as RFC 8259 requires.
 ///
@@ -49,12 +50,15 @@ fn push_optional_string(out: &mut String, value: Option<&str>) {
     }
 }
 
-/// Appends an endpoint as `{"address": "...", "port": N}`. The address is shown as in the
-/// table (see [`display_ip`]), so `jq` filters on an IPv4 address match both kinds of socket.
-fn push_endpoint(out: &mut String, addr: SocketAddr) {
+/// Appends an endpoint as `{"address": "...", "port": N, "service": "..." | null}`. The address
+/// is shown as in the table (see [`display_ip`]), so `jq` filters on an IPv4 address match both
+/// kinds of socket. `service` is the port's name from `/etc/services`, such as `https`.
+fn push_endpoint(out: &mut String, proto: &str, addr: SocketAddr, names: Option<&ServiceNames>) {
     out.push_str("{\"address\": ");
     push_string(out, &display_ip(addr).to_string());
-    let _ = write!(out, ", \"port\": {}}}", addr.port());
+    let _ = write!(out, ", \"port\": {}, \"service\": ", addr.port());
+    push_optional_string(out, names.and_then(|n| n.name(proto, addr.port())));
+    out.push('}');
 }
 
 /// Appends one owning process as `{"pid": N, "name": "...", "cmdline": "..." | null}`.
@@ -72,6 +76,7 @@ fn push_socket(
     sock: &SocketEntry,
     proc_map: &InodeMap,
     user_names: &HashMap<u32, String>,
+    names: Option<&ServiceNames>,
 ) {
     out.push_str("{\"proto\": ");
     push_string(out, sock.proto);
@@ -88,9 +93,9 @@ fn push_socket(
         out.push_str(", \"local\": null, \"remote\": null");
     } else {
         out.push_str(", \"local\": ");
-        push_endpoint(out, sock.local_addr);
+        push_endpoint(out, sock.proto, sock.local_addr, names);
         out.push_str(", \"remote\": ");
-        push_endpoint(out, sock.remote_addr);
+        push_endpoint(out, sock.proto, sock.remote_addr, names);
     }
     out.push_str(", \"uid\": ");
     match sock.uid {
@@ -138,12 +143,13 @@ pub fn format_sockets_json(
     sockets: &[SocketEntry],
     proc_map: &InodeMap,
     user_names: &HashMap<u32, String>,
+    names: Option<&ServiceNames>,
 ) -> String {
     let hidden = count_hidden_owners(proc_map, sockets.iter().map(|sock| sock.inode));
     let mut out = format!("{{\"hidden_owners\": {hidden}, \"sockets\": [");
     for (i, sock) in sockets.iter().enumerate() {
         out.push_str(if i == 0 { "\n  " } else { ",\n  " });
-        push_socket(&mut out, sock, proc_map, user_names);
+        push_socket(&mut out, sock, proc_map, user_names, names);
     }
     if !sockets.is_empty() {
         out.push('\n');
@@ -215,14 +221,14 @@ mod tests {
         );
         let users = HashMap::from([(1000, "alice".to_string())]);
 
-        let json = format_sockets_json(&[sock], &proc_map, &users);
+        let json = format_sockets_json(&[sock], &proc_map, &users, None);
         assert_eq!(
             json,
             concat!(
                 "{\"hidden_owners\": 0, \"sockets\": [\n",
                 "  {\"proto\": \"tcp6\", \"state\": \"ESTABLISHED\", ",
-                "\"local\": {\"address\": \"192.168.1.42\", \"port\": 8443}, ",
-                "\"remote\": {\"address\": \"2001:db8::10\", \"port\": 51514}, ",
+                "\"local\": {\"address\": \"192.168.1.42\", \"port\": 8443, \"service\": null}, ",
+                "\"remote\": {\"address\": \"2001:db8::10\", \"port\": 51514, \"service\": null}, ",
                 "\"uid\": 1000, \"user\": \"alice\", \"inode\": 42, \"tx_queue\": 16, \"rx_queue\": 0, ",
                 "\"owners\": [{\"pid\": 100, \"name\": \"nginx\", \"cmdline\": \"nginx: master process\"}, ",
                 "{\"pid\": 101, \"name\": \"nginx\", \"cmdline\": null}]}\n",
@@ -234,7 +240,7 @@ mod tests {
     #[test]
     fn unmapped_socket_has_null_user_and_no_owners() {
         let sock = socket("udp", "0.0.0.0:5353", "0.0.0.0:0", TcpState::Close);
-        let json = format_sockets_json(&[sock], &HashMap::new(), &HashMap::new());
+        let json = format_sockets_json(&[sock], &HashMap::new(), &HashMap::new(), None);
         assert!(json.contains("\"state\": \"UNCONN\""));
         assert!(json.contains("\"user\": null"));
         assert!(json.contains("\"owners\": []"));
@@ -245,7 +251,7 @@ mod tests {
     #[test]
     fn empty_snapshot_is_valid_json() {
         assert_eq!(
-            format_sockets_json(&[], &HashMap::new(), &HashMap::new()),
+            format_sockets_json(&[], &HashMap::new(), &HashMap::new(), None),
             "{\"hidden_owners\": 0, \"sockets\": []}\n"
         );
     }
@@ -254,7 +260,7 @@ mod tests {
     fn separates_several_sockets_with_commas() {
         let a = socket("tcp", "127.0.0.1:631", "0.0.0.0:0", TcpState::Listen);
         let b = socket("tcp", "127.0.0.1:8080", "0.0.0.0:0", TcpState::Listen);
-        let json = format_sockets_json(&[a, b], &HashMap::new(), &HashMap::new());
+        let json = format_sockets_json(&[a, b], &HashMap::new(), &HashMap::new(), None);
         let lines: Vec<&str> = json.lines().collect();
         assert_eq!(lines.len(), 4);
         assert!(lines[1].ends_with("},"));
@@ -268,10 +274,34 @@ mod tests {
             "0000000000000000: 00000002 00000000 00010000 0001 01 20112 /run/user/1000/bus",
         )
         .unwrap()];
-        let json = format_sockets_json(&entries, &HashMap::new(), &HashMap::new());
+        let json = format_sockets_json(&entries, &HashMap::new(), &HashMap::new(), None);
         assert!(
             json.contains(
                 r#"{"proto": "unix", "type": "stream", "path": "/run/user/1000/bus", "state": "LISTEN", "local": null, "remote": null, "uid": null, "user": null, "inode": 20112, "tx_queue": null, "rx_queue": null, "owners": []}"#
+            ),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn endpoints_carry_their_service_name() {
+        let names = ServiceNames::parse("https 443/tcp\n", "", "32768 60999\n");
+        let sock = socket(
+            "tcp",
+            "192.168.2.102:44276",
+            "140.82.112.25:443",
+            TcpState::Established,
+        );
+        let json = format_sockets_json(&[sock], &HashMap::new(), &HashMap::new(), Some(&names));
+        assert!(
+            json.contains(
+                r#""local": {"address": "192.168.2.102", "port": 44276, "service": null}"#
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                r#""remote": {"address": "140.82.112.25", "port": 443, "service": "https"}"#
             ),
             "{json}"
         );

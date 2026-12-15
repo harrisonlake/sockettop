@@ -10,7 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState};
 
 use crate::groups::ProcessGroup;
 use crate::net_sockets::{
@@ -18,6 +18,7 @@ use crate::net_sockets::{
     display_state_for_proto, format_socket_addr, socket_key,
 };
 use crate::proc_map::{InodeMap, owner_label, primary_owner};
+use crate::services::{ServiceNames, format_addr};
 use crate::users::format_user;
 
 /// Read-only view data passed into [`draw_ui`] on each frame.
@@ -69,12 +70,16 @@ pub struct UiSnapshot<'a> {
     pub notice: Option<&'a str>,
     /// `true` when the protocol filter is UNIX: tables show Unix socket columns.
     pub unix_view: bool,
+    /// Service names to show ports with (`:https`); `None` shows port numbers (`n`).
+    pub services: Option<&'a ServiceNames>,
+    /// `true` while the `?` key list is open over the table.
+    pub show_help: bool,
 }
 
 /// Returns cell styling for a socket state, distinguishing UDP `UNCONN` from TCP states.
 fn state_style(proto: &str, state: &TcpState) -> Style {
     // Muted cyan distinguishes connectionless UDP sockets from TCP connection states.
-    if matches!(proto, "udp" | "udp6" | "unix") && *state == TcpState::Close {
+    if matches!(proto, "udp" | "udp6" | "raw" | "raw6" | "unix") && *state == TcpState::Close {
         return Style::default().fg(Color::Cyan);
     }
 
@@ -125,24 +130,23 @@ pub fn draw_ui(
     snap: &UiSnapshot<'_>,
     table_state: &mut TableState,
 ) -> TableLayout {
-    // Wrap the key hints first: on narrow terminals the footer grows instead of cutting them off.
-    let hints = if snap.searching {
+    let hints = if snap.show_help {
+        HELP_OPEN_HINTS
+    } else if snap.searching {
         SEARCH_HINTS
     } else if snap.groups.is_some() {
         GROUP_HINTS
     } else {
         NORMAL_HINTS
     };
-    let footer_lines = wrap_hints(hints, frame.area().width.saturating_sub(2) as usize);
-    let footer_height = footer_lines.len() as u16 + 2;
 
-    // Reserve a fixed 3-row header and a footer sized to its hints, with a flexible body between.
+    // A 3-row header, a one-line footer of key hints, and the body between them.
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
-            Constraint::Length(footer_height),
+            Constraint::Length(1),
         ])
         .split(frame.area());
 
@@ -172,7 +176,10 @@ pub fn draw_ui(
         None => render_socket_table(frame, table_area, snap, table_state),
     }
 
-    render_footer(frame, outer[2], footer_lines);
+    render_footer(frame, outer[2], hints);
+    if snap.show_help {
+        render_help(frame, frame.area());
+    }
 
     if snap.no_color {
         strip_colors(frame.buffer_mut());
@@ -277,16 +284,18 @@ fn unix_inspector_lines<'a>(
 fn inet_inspector_lines<'a>(snap: &UiSnapshot<'a>, sock: &SocketEntry) -> Vec<Line<'a>> {
     let label = |text: &'a str| Span::styled(text, Style::default().fg(Color::Yellow));
 
-    // Show the normalized display address, and the exact kernel form only when it differs
-    // (for example IPv4-mapped IPv6 such as `[::ffff:10.0.0.1]:443`).
-    let endpoint = |addr| {
-        let display = format_socket_addr(addr);
-        let exact = addr.to_string();
-        if display == exact {
-            display
-        } else {
-            format!("{display}  (exact: {exact})")
+    // Show the normalized display address with the port's service name, and the exact kernel
+    // form only when it differs (for example IPv4-mapped IPv6 such as `[::ffff:10.0.0.1]:443`).
+    let endpoint = |addr: std::net::SocketAddr| {
+        let mut text = format_socket_addr(addr);
+        if let Some(name) = snap.services.and_then(|n| n.name(sock.proto, addr.port())) {
+            text.push_str(&format!(" ({name})"));
         }
+        let exact = addr.to_string();
+        if format_socket_addr(addr) != exact {
+            text.push_str(&format!("  (exact: {exact})"));
+        }
+        text
     };
 
     vec![
@@ -432,8 +441,13 @@ fn group_inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
             group.sockets, group.listen, group.established
         )
     } else {
+        let raw = if group.raw > 0 {
+            format!("  RAW {}", group.raw)
+        } else {
+            String::new()
+        };
         format!(
-            "{}  |  TCP {}  UDP {}  |  LISTEN {}  ESTABLISHED {}",
+            "{}  |  TCP {}  UDP {}{raw}  |  LISTEN {}  ESTABLISHED {}",
             group.sockets, group.tcp, group.udp, group.listen, group.established
         )
     };
@@ -916,8 +930,12 @@ fn render_socket_table(
             SocketColumn::Kind => Cell::from(sock.unix.as_ref().map_or("-", |u| u.kind.as_str())),
             SocketColumn::State => Cell::from(state_label(sock, layout.short_state))
                 .style(state_style(sock.proto, &sock.state)),
-            SocketColumn::Local => Cell::from(format_socket_addr(sock.local_addr)),
-            SocketColumn::Remote => Cell::from(format_socket_addr(sock.remote_addr)),
+            SocketColumn::Local => {
+                Cell::from(format_addr(snap.services, sock.proto, sock.local_addr))
+            }
+            SocketColumn::Remote => {
+                Cell::from(format_addr(snap.services, sock.proto, sock.remote_addr))
+            }
             // Unnamed sockets (most client ends) have no path.
             SocketColumn::Path => match sock.unix.as_ref().and_then(|u| u.path.as_deref()) {
                 Some(path) => Cell::from(path.to_string()),
@@ -1114,75 +1132,182 @@ fn render_group_table(
     frame.render_stateful_widget(table, area, table_state);
 }
 
-/// Key hints shown in the socket view. Each arrow is paired with its letter (`↑` with `k`, `↓` with
-/// `j`); `Ctrl+C` also quits but is left out to save space.
-const NORMAL_HINTS: &[&str] = &[
-    "[↑k ↓j] move",
-    "[PgUp/PgDn g/G] page",
-    "[/] search",
-    "[f] filter",
-    "[p] proto",
-    "[s] sort",
-    "[P] processes",
-    "[i] inspect",
-    "[y/Y] copy",
-    "[space] pause",
-    "[q] quit",
-];
-
-/// Key hints shown in the `P` process view.
-const GROUP_HINTS: &[&str] = &[
-    "[↑k ↓j] move",
-    "[PgUp/PgDn g/G] page",
-    "[Enter] its sockets",
-    "[P] all sockets",
-    "[/] search",
-    "[f] filter",
-    "[p] proto",
-    "[i] inspect",
-    "[y/Y] copy",
-    "[space] pause",
-    "[q] quit",
-];
-
-/// Key hints shown while typing a search query.
-const SEARCH_HINTS: &[&str] = &[
-    "[type] query",
-    "[Bksp] delete",
-    "[Enter] apply",
-    "[Esc] clear",
-];
-
-/// Packs key hints into as few lines as fit in `width` columns, never splitting a single hint.
-fn wrap_hints(hints: &[&str], width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut current_width = 0;
-
-    for hint in hints {
-        let hint_width = hint.chars().count();
-        // Lines start with one space of padding; hints on the same line are two spaces apart.
-        let separator = if current.is_empty() { 1 } else { 2 };
-        if !current.is_empty() && current_width + separator + hint_width > width {
-            lines.push(std::mem::take(&mut current));
-            current_width = 0;
-        }
-        let separator = if current.is_empty() { " " } else { "  " };
-        current.push_str(separator);
-        current.push_str(hint);
-        current_width += separator.len() + hint_width;
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
+/// One key hint in the footer.
+struct Hint {
+    key: &'static str,
+    action: &'static str,
+    /// Order in which hints are left out when the footer is too narrow, lowest first; `None`
+    /// is always shown.
+    drop_rank: Option<u8>,
 }
 
-/// Draws the context-sensitive key hints already wrapped to the footer's width.
-fn render_footer(frame: &mut Frame, area: Rect, lines: Vec<String>) {
-    let lines: Vec<Line> = lines.into_iter().map(Line::from).collect();
-    let footer = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title("Keys"));
-    frame.render_widget(footer, area);
+const fn hint(key: &'static str, action: &'static str, drop_rank: Option<u8>) -> Hint {
+    Hint {
+        key,
+        action,
+        drop_rank,
+    }
+}
+
+/// Key hints in the socket view. Each arrow is paired with its letter (`↑` with `k`, `↓` with
+/// `j`). `?` lists every key, so the footer only needs the common ones.
+const NORMAL_HINTS: &[Hint] = &[
+    hint("↑k ↓j", "move", Some(9)),
+    hint("/", "search", Some(10)),
+    hint("f", "filter", Some(7)),
+    hint("p", "proto", Some(8)),
+    hint("s", "sort", Some(4)),
+    hint("P", "processes", Some(6)),
+    hint("i", "details", Some(5)),
+    hint("n", "names", Some(1)),
+    hint("y", "copy", Some(2)),
+    hint("space", "pause", Some(3)),
+    hint("?", "help", None),
+    hint("q", "quit", None),
+];
+
+/// Key hints in the `P` process view.
+const GROUP_HINTS: &[Hint] = &[
+    hint("↑k ↓j", "move", Some(9)),
+    hint("Enter", "its sockets", Some(10)),
+    hint("P", "all sockets", Some(8)),
+    hint("/", "search", Some(7)),
+    hint("f", "filter", Some(5)),
+    hint("p", "proto", Some(6)),
+    hint("i", "details", Some(4)),
+    hint("y", "copy", Some(2)),
+    hint("space", "pause", Some(3)),
+    hint("?", "help", None),
+    hint("q", "quit", None),
+];
+
+/// Key hints while typing a search query.
+const SEARCH_HINTS: &[Hint] = &[
+    hint("type", "to search", Some(1)),
+    hint("Bksp", "delete", Some(0)),
+    hint("Enter", "keep", None),
+    hint("Esc", "clear", None),
+];
+
+/// Key hint while the `?` key list is open.
+const HELP_OPEN_HINTS: &[Hint] = &[hint("any key", "close", None)];
+
+/// Width of a hint as drawn: the key, a space, and the action.
+fn hint_width(hint: &Hint) -> usize {
+    Span::raw(hint.key).width() + 1 + Span::raw(hint.action).width()
+}
+
+/// The hints that fit on one line `width` columns wide, in their original order: the lowest
+/// ranked are left out first. Each hint takes two spaces before it.
+fn fit_hints(hints: &[Hint], width: usize) -> Vec<&Hint> {
+    let mut shown: Vec<&Hint> = hints.iter().collect();
+    let total = |shown: &[&Hint]| shown.iter().map(|h| 2 + hint_width(h)).sum::<usize>();
+    while total(&shown) > width {
+        let Some(lowest) = shown
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.drop_rank.map(|rank| (rank, i)))
+            .min()
+            .map(|(_, i)| i)
+        else {
+            break;
+        };
+        shown.remove(lowest);
+    }
+    shown
+}
+
+/// Draws the key hints on one line: keys highlighted, actions plain, lowest-priority hints left
+/// out when the terminal is narrow.
+fn render_footer(frame: &mut Frame, area: Rect, hints: &[Hint]) {
+    let key_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    let mut spans = Vec::new();
+    for hint in fit_hints(hints, usize::from(area.width)) {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(hint.key, key_style));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(hint.action, Style::default().fg(Color::Gray)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Every key, for the `?` overlay: `("", title)` starts a section.
+const HELP: &[(&str, &str)] = &[
+    ("", "Move"),
+    ("↑ k  ↓ j", "select the row above or below"),
+    ("PgUp  PgDn", "move by one screen"),
+    ("g Home  G End", "jump to the first or last row"),
+    ("wheel, click", "scroll, or select the clicked row"),
+    ("", "View"),
+    ("/", "search as you type; Enter keeps it, Esc clears it"),
+    ("f", "filter by state"),
+    ("p", "protocol: all, TCP, UDP, raw, Unix"),
+    ("s", "sort"),
+    (
+        "P",
+        "one row per process; Enter lists its sockets, Esc goes back",
+    ),
+    ("i", "details of the selected row"),
+    ("n", "service names (:https) or port numbers (:443)"),
+    ("", "Act"),
+    ("y", "copy the address, Unix path, or (processes) PID"),
+    ("Y", "copy the PID, or (processes) the command line"),
+    ("space", "pause or resume refreshing"),
+    ("q  Ctrl+C", "quit"),
+];
+
+/// Draws the `?` key list in a box over the middle of `area`.
+fn render_help(frame: &mut Frame, area: Rect) {
+    let key_width = HELP
+        .iter()
+        .map(|(key, _)| Span::raw(*key).width())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<Line> = HELP
+        .iter()
+        .map(|&(key, text)| {
+            if key.is_empty() {
+                Line::from(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                let pad = " ".repeat(key_width - Span::raw(key).width() + 2);
+                Line::from(vec![
+                    Span::styled(
+                        format!("  {key}"),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!("{pad}{text}")),
+                ])
+            }
+        })
+        .collect();
+
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = (content_width + 4).min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Keys ")
+        .title_bottom(Line::from(" any key closes ").right_aligned());
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(block.padding(ratatui::widgets::Padding::horizontal(1))),
+        popup,
+    );
 }
 
 #[cfg(test)]
@@ -1286,6 +1411,8 @@ mod tests {
             no_color: false,
             notice: None,
             unix_view: false,
+            services: None,
+            show_help: false,
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
@@ -1358,6 +1485,8 @@ mod tests {
             no_color: false,
             notice: None,
             unix_view: false,
+            services: None,
+            show_help: false,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(200, 3)).unwrap();
@@ -1374,22 +1503,50 @@ mod tests {
     }
 
     #[test]
-    fn wraps_key_hints_without_splitting_them() {
-        // Wide terminal: everything on one line.
-        let wide = wrap_hints(NORMAL_HINTS, 200);
-        assert_eq!(wide.len(), 1);
-        assert!(wide[0].contains("[q] quit"));
+    fn footer_fits_one_line_and_keeps_help_and_quit() {
+        let keys = |width| {
+            fit_hints(NORMAL_HINTS, width)
+                .iter()
+                .map(|h| h.key)
+                .collect::<Vec<_>>()
+        };
+        // Wide: every hint, in order.
+        assert_eq!(keys(200).len(), NORMAL_HINTS.len());
+        // 124 columns (the README screenshot's width) fits every hint on one line.
+        assert_eq!(keys(124).len(), NORMAL_HINTS.len());
+        // Narrower: the least used go first, order is kept, and `?` and `q` always stay.
+        let at_80 = keys(80);
+        assert!(at_80.len() < NORMAL_HINTS.len());
+        assert!(!at_80.contains(&"n") && !at_80.contains(&"y"));
+        assert_eq!(at_80[0], "↑k ↓j");
+        assert_eq!(&at_80[at_80.len() - 2..], ["?", "q"]);
+        assert_eq!(keys(10), ["?", "q"]);
+        for width in [20, 40, 60, 80, 100] {
+            let used: usize = fit_hints(NORMAL_HINTS, width)
+                .iter()
+                .map(|h| 2 + hint_width(h))
+                .sum();
+            assert!(used <= width, "{width}: {used}");
+        }
+    }
 
-        // Narrow terminal: several lines, none wider than the limit, every hint intact.
-        let narrow = wrap_hints(NORMAL_HINTS, 40);
-        assert!(narrow.len() > 1);
-        for line in &narrow {
-            assert!(line.chars().count() <= 40, "line too wide: {line:?}");
+    #[test]
+    fn help_overlay_lists_every_key() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| render_help(frame, frame.area()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        for (key, desc) in HELP {
+            assert!(text.contains(desc), "missing {desc}");
+            assert!(text.contains(key), "missing {key}");
         }
-        let joined = narrow.join("  ");
-        for hint in NORMAL_HINTS {
-            assert!(joined.contains(hint), "hint split or missing: {hint}");
-        }
+        assert!(text.contains("any key closes"));
     }
 
     #[test]
@@ -1492,6 +1649,8 @@ mod tests {
             no_color: false,
             notice: None,
             unix_view: false,
+            services: None,
+            show_help: false,
         };
         let mut terminal = Terminal::new(TestBackend::new(65, 6)).unwrap();
         terminal
@@ -1558,6 +1717,8 @@ mod tests {
             no_color: false,
             notice: None,
             unix_view: false,
+            services: None,
+            show_help: false,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
@@ -1646,6 +1807,8 @@ mod tests {
             no_color: false,
             notice: None,
             unix_view: false,
+            services: None,
+            show_help: false,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(100, 6)).unwrap();
@@ -1742,6 +1905,8 @@ mod tests {
             no_color: false,
             notice: None,
             unix_view: false,
+            services: None,
+            show_help: false,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
@@ -1765,7 +1930,7 @@ mod tests {
         assert!(text.contains("processes: 2 | sockets: 4"), "{text}");
         assert!(text.contains("Processes"));
         assert!(text.contains("(no owner)"));
-        assert!(text.contains("[Enter] its sockets"));
+        assert!(text.contains("Enter its sockets"));
         // Inspector: the process, its user and command, counts, listener and busiest host.
         assert!(text.contains("Process Details"));
         assert!(text.contains("firefox (PID 3795)"));
@@ -1880,6 +2045,8 @@ mod tests {
                 no_color: false,
                 notice: None,
                 unix_view: false,
+                services: None,
+                show_help: false,
             };
             let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
             terminal
@@ -1938,6 +2105,8 @@ mod tests {
                 no_color,
                 notice: Some("copied 10.0.0.15:443"),
                 unix_view: false,
+                services: None,
+                show_help: false,
             };
             let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
             let mut table_state = TableState::default();
@@ -2025,6 +2194,8 @@ mod tests {
                 no_color: false,
                 notice: None,
                 unix_view: true,
+                services: None,
+                show_help: false,
             };
             let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
             let mut table_state = TableState::default();

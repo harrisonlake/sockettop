@@ -21,6 +21,10 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **Pause & Snapshot Modes:** Pause live polling (`Space`) to inspect a static view, set custom refresh intervals (`--interval-ms <ms>`), or print a single plain-text table and exit (`--once`).
 * **JSON Output for Scripts:** `--json` prints one snapshot as JSON and exits: every socket with its protocol, state, endpoints, user, inode, queue sizes, and all owning processes with their command lines, ready to pipe into `jq`.
 * **Unix Domain Sockets (`--proto unix`):** Press `p` until the header says `UNIX`, or start with `--proto unix`, to see the local sockets programs use to talk to each other (D-Bus, Wayland, PipeWire, Docker and the like) from `/proc/net/unix`. The table shows each socket's type (`stream`, `dgram`, `seqpacket`), state (`LISTEN`, `CONNECTED`, `UNCONN`), path, and owning process. Abstract names start with `@`; unnamed sockets, such as the client end of most connections, show `-`. Filters, search (by path), sorting (`s`: by path), the process view, the inspector, `--once`, and `--json` all work on them. They are a separate mode rather than part of `ALL` because a desktop typically has hundreds of them.
+* **Service Names (`n`):** Ports are shown by their names from `/etc/services`, such as `140.82.112.25:https` or `127.0.0.53:domain`, read once at startup with no network lookups. Ports from the kernel's ephemeral range (the random local port of an outgoing connection) keep their numbers, since a name registered for such a port has nothing to do with the connection. Press `n` or start with `-n` / `--numeric` for plain port numbers. Search matches names too, so `/https` finds every connection to port 443, and the inspector shows both (`140.82.112.25:443 (https)`).
+* **Raw Sockets (`--proto raw`):** The sockets `ping`, DHCP clients and packet tools use, from `/proc/net/raw` and `raw6`. They are part of `ALL`; their "port" is the IP protocol they receive, shown by name (`[::]:ipv6-icmp`).
+* **Key List (`?`):** Every key with a short description, in a box over the table. The footer is a single line that shows the most useful keys, and on narrow terminals leaves out the least used ones first; `? help` and `q quit` always stay.
+* **Narrow Terminals:** Below about 96 columns the socket table gives up whole columns, least useful first (`PROTO`, then `PID`, then long state names), so full addresses with their ports stay readable instead of being cut off.
 * **Copy to Clipboard (`y` / `Y`):** `y` copies the selected socket's remote address (its local address for listening or unconnected sockets), `Y` its owner's PID. In the process view, `y` copies the PID and `Y` the full command line. It uses the terminal's own clipboard support (OSC 52), so it works over SSH with no extra tools; in tmux, enable it with `set -g set-clipboard on`.
 * **`NO_COLOR`:** Set the `NO_COLOR` environment variable to draw the interactive view without colour, following [no-color.org](https://no-color.org). The selected row is shown reversed instead.
 * **Man Page & Shell Completions:** `socktop(1)` and completions for bash, zsh, and fish come in every release archive.
@@ -28,14 +32,15 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 
 ## Architecture
 
-`socktop` is organized into eight focused modules:
+`socktop` is organized into nine focused modules:
 
 * **`src/main.rs`:** Parses CLI flags (`--once`, `--json`, the filter flags, `--interval-ms`, `--version`, `--help`), tracks newly opened connections, handles keyboard and mouse input, manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
-* **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6,unix}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
+* **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6,raw,raw6,unix}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
 * **`src/proc_map.rs`:** Walks `/proc/<pid>/fd` to parse `socket:[<inode>]` symlinks and reads `/proc/<pid>/comm` and `/proc/<pid>/cmdline`, building an inode-to-owners lookup map (every `ProcessInfo` holding the socket, lowest PID first) while tolerating exiting or restricted processes.
 * **`src/users.rs`:** Detects whether `socktop` runs as root, and parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
 * **`src/groups.rs`:** Groups sockets by owning process for the `P` view and `--once --group`: per-process counts, listening addresses, and remote hosts.
 * **`src/json.rs`:** Formats a snapshot as JSON for `--json`, written by hand (with full string escaping) to keep `socktop` at two dependencies.
+* **`src/services.rs`:** Reads `/etc/services`, `/etc/protocols`, and the ephemeral port range to name ports (`443` → `https`) and the IP protocols of raw sockets.
 * **`src/clipboard.rs`:** Builds the OSC 52 escape sequence (with its own small base64 encoder) that asks the terminal to put copied text on the clipboard.
 * **`src/ui.rs`:** Renders the status header, scrollable socket table, optional `[i]` socket inspector pane, and context-sensitive footer using `ratatui`.
 
@@ -100,12 +105,13 @@ cargo run -- --version
 
 ```json
 {"hidden_owners": 0, "sockets": [
-  {"proto": "tcp", "state": "LISTEN", "local": {"address": "127.0.0.1", "port": 8080}, "remote": {"address": "0.0.0.0", "port": 0}, "uid": 1000, "user": "alice", "inode": 42100, "tx_queue": 0, "rx_queue": 0, "owners": [{"pid": 1200, "name": "python3", "cmdline": "python3 -m http.server 8080"}]}
+  {"proto": "tcp", "state": "LISTEN", "local": {"address": "127.0.0.1", "port": 8080, "service": "http-alt"}, "remote": {"address": "0.0.0.0", "port": 0, "service": null}, "uid": 1000, "user": "alice", "inode": 42100, "tx_queue": 0, "rx_queue": 0, "owners": [{"pid": 1200, "name": "python3", "cmdline": "python3 -m http.server 8080"}]}
 ]}
 ```
 
 * `state` uses the same labels as the table (`ESTABLISHED`, `LISTEN`, `UNCONN`, ...).
 * `address` is shown as in the table: IPv4-mapped IPv6 is unwrapped to plain IPv4.
+* `service` is the port's name from `/etc/services` (`null` for unnamed and ephemeral ports, and always with `--numeric`). For raw sockets, `port` is the IP protocol number and `service` its name.
 * `user` is `null` when the UID has no entry in `/etc/passwd`; `cmdline` is `null` for kernel threads.
 * `hidden_owners` counts the listed sockets whose owner exists but could not be read because it belongs to another user; running with `sudo` reveals them.
 * `owners` lists every process holding the socket, lowest PID first, and is empty when the owner is hidden or the socket is kernel-held (such as `TIME-WAIT`).
@@ -149,12 +155,14 @@ git push origin master v0.2.1
 | `g` or `Home` / `G` or `End` | Normal | Jump to the first / last row |
 | `/` | Normal | Enter live search mode |
 | `f` | Normal | Cycle socket state filter (adapted to active protocol filter) |
-| `p` | Normal | Cycle protocol filter (`ALL` -> `TCP` -> `UDP` -> `UNIX`); `ALL` is every TCP and UDP socket |
+| `p` | Normal | Cycle protocol filter (`ALL` -> `TCP` -> `UDP` -> `RAW` -> `UNIX`); `ALL` is every TCP, UDP, and raw socket |
 | `s` | Sockets | Cycle sort mode (`DEFAULT` -> `LOCAL-PORT` -> `REMOTE-PORT` -> `PID`; for Unix sockets `DEFAULT` -> `PATH` -> `PID`); the process view is always sorted by socket count |
 | `P` | Normal | Switch between one row per socket and one row per process |
 | `Enter` | Processes | List the selected process's sockets |
 | `Esc` | Normal | Go back to all sockets after `Enter` on a process |
 | `i` | Normal | Toggle the socket or process details inspector pane |
+| `n` | Normal | Switch between service names (`:https`) and port numbers (`:443`) |
+| `?` | Normal | Show every key; any key closes it |
 | `y` | Normal | Copy the remote address (local for listening or unconnected sockets), or a Unix socket's path; in the process view, the PID |
 | `Y` | Normal | Copy the owner's PID; in the process view, the full command line |
 | `Space` | Normal | Pause or resume `/proc` polling |
