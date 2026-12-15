@@ -79,7 +79,7 @@ impl Default for CliConfig {
 /// Usage text printed by `--help` (stdout) and after invalid arguments (stderr).
 const USAGE: &str = "\
 usage: socktop [--once | --json] [--group] [--numeric] [--resolve]
-               [--proto <p>] [--state <s>] [--search <text>] [--interval-ms <ms>]
+               [--proto <p>] [--state <s>] [--search <text>] [-d <seconds>]
 
   --once              print one plain-text snapshot to stdout and exit
   --json              print one snapshot as JSON to stdout and exit
@@ -92,7 +92,8 @@ usage: socktop [--once | --json] [--group] [--numeric] [--resolve]
                       (connected is the same as established, for unix sockets)
   --search <text>     show only sockets matching text: process, PID, address, port, service name,
                       protocol, or state; for unix sockets, path and type
-  --interval-ms <ms>  refresh interval for the interactive view (default 1000)
+  -d, --delay <s>     refresh every <s> seconds in the interactive view, such as 0.5 (default 1)
+  --interval-ms <ms>  the same in milliseconds, such as 500
   -V, --version       show the version
   -h, --help          show this help
 
@@ -500,6 +501,10 @@ where
             "--group" => cfg.view.grouped = true,
             "--numeric" | "-n" => cfg.view.numeric = true,
             "--resolve" | "-r" => cfg.view.resolve = true,
+            "-d" | "--delay" => {
+                let val = flag_value(&mut iter, arg.as_str())?;
+                cfg.interval_ms = parse_delay(&val)?;
+            }
             "--interval-ms" => {
                 let val = flag_value(&mut iter, "--interval-ms")?;
                 let parsed = val
@@ -1710,6 +1715,25 @@ fn event_loop(
     }
 }
 
+/// Parses a `--delay` in seconds, such as `0.5` or `2`, into milliseconds. Anything that rounds to
+/// under a millisecond is refused: it would make the view redraw without pause.
+fn parse_delay(val: &str) -> Result<u64, String> {
+    let secs: f64 = val
+        .parse()
+        .ok()
+        .filter(|s: &f64| s.is_finite())
+        .ok_or_else(|| format!("invalid --delay value '{val}' (seconds, such as 0.5)"))?;
+    let ms = (secs * 1000.0).round();
+    if ms < 1.0 {
+        return Err("--delay must be at least 0.001 seconds".to_string());
+    }
+    // Over a day is surely a mistake, and keeps the conversion in range.
+    if ms > 86_400_000.0 {
+        return Err("--delay must be at most 86400 seconds".to_string());
+    }
+    Ok(ms as u64)
+}
+
 /// Parses CLI arguments and runs either the one-shot stdout mode or the interactive TUI.
 fn main() {
     let cfg = match parse_args(std::env::args()) {
@@ -2690,5 +2714,37 @@ mod tests {
         // Raw sockets count separately in the process view, not as UDP.
         let groups = group_by_process(&sockets, &map);
         assert_eq!((groups[0].tcp, groups[0].udp, groups[0].raw), (1, 0, 1));
+    }
+
+    #[test]
+    fn delay_takes_seconds_like_top() {
+        let parse = |a: &[&str]| {
+            parse_args(
+                std::iter::once("socktop")
+                    .chain(a.iter().copied())
+                    .map(String::from),
+            )
+        };
+        assert_eq!(parse(&["-d", "0.5"]).unwrap().interval_ms, 500);
+        assert_eq!(parse(&["--delay", "2"]).unwrap().interval_ms, 2000);
+        assert_eq!(parse(&["--interval-ms", "250"]).unwrap().interval_ms, 250);
+        // The last one given wins, whichever form it has.
+        assert_eq!(
+            parse(&["-d", "3", "--interval-ms", "100"])
+                .unwrap()
+                .interval_ms,
+            100
+        );
+        assert!(parse(&["-d", "0"]).unwrap_err().contains("at least"));
+        assert!(parse(&["-d", "0.0001"]).is_err());
+        assert!(parse(&["-d", "-1"]).is_err());
+        assert!(
+            parse(&["-d", "fast"])
+                .unwrap_err()
+                .contains("invalid --delay")
+        );
+        assert!(parse(&["-d", "inf"]).is_err());
+        assert!(parse(&["-d", "NaN"]).is_err());
+        assert!(parse(&["-d"]).unwrap_err().contains("requires a value"));
     }
 }

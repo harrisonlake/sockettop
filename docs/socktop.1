@@ -13,8 +13,8 @@ socktop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the proc
 .IR state ]
 .RB [ \-\-search
 .IR text ]
-.RB [ \-\-interval\-ms
-.IR ms ]
+.RB [ \-d
+.IR seconds ]
 .br
 .B socktop
 .BR \-V " | " \-\-version
@@ -118,8 +118,13 @@ contains
 ignoring case.
 Unix sockets match on their path and type instead of addresses and ports.
 .TP
+.BR \-d ", " \-\-delay " \fIseconds\fR"
+Refresh interval of the interactive view, in seconds, such as
+.B 0.5
+(default 1).
+.TP
 .BI \-\-interval\-ms " ms"
-Refresh interval of the interactive view, in milliseconds (default 1000).
+The same interval in milliseconds.
 .TP
 .BR \-V ", " \-\-version
 Show the version and exit.

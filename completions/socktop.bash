@@ -16,13 +16,13 @@ _socktop() {
             mapfile -t COMPREPLY < <(compgen -W "all established connected listen close-wait time-wait unconn" -- "$cur")
             return
             ;;
-        --search | --interval-ms)
+        --search | --interval-ms | -d | --delay)
             # Free text or a number: nothing to suggest.
             return
             ;;
     esac
 
-    mapfile -t COMPREPLY < <(compgen -W "--once --json --group --numeric --resolve --proto --state --search --interval-ms --version --help -n -r -V -h" -- "$cur")
+    mapfile -t COMPREPLY < <(compgen -W "--once --json --group --numeric --resolve --proto --state --search --delay --interval-ms --version --help -n -r -d -V -h" -- "$cur")
 }
 
 complete -F _socktop socktop

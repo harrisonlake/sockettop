@@ -5,7 +5,7 @@
 //! per line, so it reads well in a terminal and pipes straight into tools such as `jq`:
 //!
 //! ```text
-//! {"hidden_owners": 0, "sockets": [
+//! {"version": 1, "hidden_owners": 0, "sockets": [
 //!   {"proto": "tcp", "state": "LISTEN", "local": {"address": "127.0.0.1", "port": 631, "service": "ipp"}, ...},
 //!   ...
 //! ]}
@@ -173,8 +173,12 @@ fn push_socket(
     out.push_str("]}");
 }
 
-/// Formats `sockets` as a JSON document: `{"hidden_owners": N, "sockets": [...]}`, one socket
-/// per line. `hidden_owners` counts the listed sockets whose owner exists but could not be read
+/// Version of the JSON format. It goes up only when a change could break a script that reads
+/// it (a field renamed, removed, or given another meaning); new fields don't change it.
+pub const JSON_FORMAT_VERSION: u32 = 1;
+
+/// Formats `sockets` as a JSON document:
+/// `{"version": 1, "hidden_owners": N, "sockets": [...]}`, one socket per line. `hidden_owners` counts the listed sockets whose owner exists but could not be read
 /// (other users' processes without root); their `owners` arrays are empty.
 pub fn format_sockets_json(
     sockets: &[SocketEntry],
@@ -183,7 +187,9 @@ pub fn format_sockets_json(
     names: Option<&ServiceNames>,
 ) -> String {
     let hidden = count_hidden_owners(proc_map, sockets.iter().map(|sock| sock.inode));
-    let mut out = format!("{{\"hidden_owners\": {hidden}, \"sockets\": [");
+    let mut out = format!(
+        "{{\"version\": {JSON_FORMAT_VERSION}, \"hidden_owners\": {hidden}, \"sockets\": ["
+    );
     for (i, sock) in sockets.iter().enumerate() {
         out.push_str(if i == 0 { "\n  " } else { ",\n  " });
         push_socket(&mut out, sock, proc_map, user_names, names);
@@ -264,7 +270,7 @@ mod tests {
         assert_eq!(
             json,
             concat!(
-                "{\"hidden_owners\": 0, \"sockets\": [\n",
+                "{\"version\": 1, \"hidden_owners\": 0, \"sockets\": [\n",
                 "  {\"proto\": \"tcp6\", \"state\": \"ESTABLISHED\", ",
                 "\"local\": {\"address\": \"192.168.1.42\", \"port\": 8443, \"service\": null, \"host\": null}, ",
                 "\"remote\": {\"address\": \"2001:db8::10\", \"port\": 51514, \"service\": null, \"host\": null}, ",
@@ -284,14 +290,14 @@ mod tests {
         assert!(json.contains("\"user\": null"));
         assert!(json.contains("\"owners\": []"));
         // Inode 42 has no readable owner, so it counts as hidden.
-        assert!(json.starts_with("{\"hidden_owners\": 1, "));
+        assert!(json.starts_with("{\"version\": 1, \"hidden_owners\": 1, "));
     }
 
     #[test]
     fn empty_snapshot_is_valid_json() {
         assert_eq!(
             format_sockets_json(&[], &HashMap::new(), &HashMap::new(), None),
-            "{\"hidden_owners\": 0, \"sockets\": []}\n"
+            "{\"version\": 1, \"hidden_owners\": 0, \"sockets\": []}\n"
         );
     }
 
