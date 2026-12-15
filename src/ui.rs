@@ -48,7 +48,7 @@ pub struct UiSnapshot<'a> {
     pub selected_socket: Option<&'a SocketEntry>,
     /// Error from the most recent failed refresh; the table then shows the last good snapshot.
     pub refresh_error: Option<&'a str>,
-    /// Width wanted for the LOCAL and REMOTE columns; [`fit_address_width`] caps it to the terminal.
+    /// Width wanted for the LOCAL and REMOTE columns; [`socket_layout`] fits it to the terminal.
     pub addr_width: usize,
     /// Number of sockets whose owner is hidden, while the brief launch hint is showing; `None`
     /// once it has expired or when nothing is hidden.
@@ -672,25 +672,213 @@ fn strip_colors(buf: &mut Buffer) {
 const NEW_MARK_WIDTH: u16 = 1;
 const PROTO_WIDTH: u16 = 7;
 const STATE_WIDTH: u16 = 13;
+/// STATE column on narrow terminals, with `ESTABLISHED` and `DISCONNECTING` shortened.
+const SHORT_STATE_WIDTH: u16 = 10;
 const PID_WIDTH: u16 = 9;
 const PROCESS_MIN_WIDTH: u16 = 12;
+/// PROCESS column's minimum once every other column has been given up.
+const NARROW_PROCESS_MIN_WIDTH: u16 = 8;
 /// PROCESS column in the Unix view: a full 15-character name plus a `(+N)` shared count.
 const UNIX_PROCESS_WIDTH: u16 = 21;
+/// PROCESS column in the Unix view on narrow terminals: a full name, without the count.
+const NARROW_UNIX_PROCESS_WIDTH: u16 = 15;
+/// Room the PATH column needs before the Unix view gives up another column for it.
+const UNIX_PATH_MIN_WIDTH: u16 = 20;
 
-/// Everything in a table row except the two address columns: borders (2), the `▸ ` selection
-/// marker (2), one space between each of the seven columns (6), and the other columns.
-const NON_ADDRESS_WIDTH: u16 =
-    2 + 2 + 6 + NEW_MARK_WIDTH + PROTO_WIDTH + STATE_WIDTH + PID_WIDTH + PROCESS_MIN_WIDTH;
+/// A column of the socket table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketColumn {
+    /// The `●` marking a new connection.
+    Mark,
+    Proto,
+    /// Unix socket type.
+    Kind,
+    State,
+    Local,
+    Remote,
+    /// Unix socket path.
+    Path,
+    Pid,
+    Process,
+}
 
-/// Caps the wanted address column width so both address columns fit in a table `table_width`
-/// wide without squeezing the PROCESS column below its minimum.
+/// The socket table's columns for a given width, and how wide the flexible ones are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SocketLayout {
+    columns: Vec<SocketColumn>,
+    /// `true` when the STATE column is narrow and long state names are shortened.
+    short_state: bool,
+    /// Width of each address column (TCP and UDP view).
+    addr_width: u16,
+    /// Width of the PROCESS column: its minimum in the TCP and UDP view, where it takes the
+    /// remaining space, and its fixed width in the Unix view, where PATH takes the rest.
+    process_width: u16,
+}
+
+impl SocketLayout {
+    /// Width of one non-flexible column.
+    fn width(&self, column: SocketColumn) -> u16 {
+        match column {
+            SocketColumn::Mark => NEW_MARK_WIDTH,
+            SocketColumn::Proto => PROTO_WIDTH,
+            SocketColumn::Kind => UNIX_KIND_WIDTH as u16,
+            SocketColumn::State if self.short_state => SHORT_STATE_WIDTH,
+            SocketColumn::State => STATE_WIDTH,
+            SocketColumn::Local | SocketColumn::Remote => self.addr_width,
+            SocketColumn::Path => 0,
+            SocketColumn::Pid => PID_WIDTH,
+            SocketColumn::Process => self.process_width,
+        }
+    }
+
+    /// Room in a table `table_width` wide left for the flexible columns (the two address
+    /// columns, or PATH): what the borders (2), the `▸ ` marker (2), one space between columns,
+    /// and every other column don't use.
+    fn room(&self, table_width: u16) -> u16 {
+        let flexible = |c: &&SocketColumn| {
+            matches!(
+                c,
+                SocketColumn::Local | SocketColumn::Remote | SocketColumn::Path
+            )
+        };
+        let fixed: u16 = self
+            .columns
+            .iter()
+            .filter(|c| !flexible(c))
+            .map(|c| self.width(*c))
+            .sum();
+        let gaps = self.columns.len() as u16 - 1;
+        table_width.saturating_sub(4 + gaps + fixed)
+    }
+
+    /// Constraints for ratatui, in column order.
+    fn constraints(&self) -> Vec<Constraint> {
+        self.columns
+            .iter()
+            .map(|&c| match c {
+                SocketColumn::Path => Constraint::Fill(1),
+                SocketColumn::Process if !self.columns.contains(&SocketColumn::Path) => {
+                    Constraint::Min(self.process_width)
+                }
+                _ => Constraint::Length(self.width(c)),
+            })
+            .collect()
+    }
+}
+
+/// Picks the socket table's columns for a table `table_width` wide. Rather than squeezing every
+/// column until addresses and paths are cut off, narrow terminals give up whole columns, least
+/// useful first: PROTO (or PID in the Unix view), then PID, then the long state names.
 ///
-/// Never goes below [`MIN_ADDR_WIDTH`]: on a terminal too narrow even for that, addresses are cut
-/// off as before rather than the layout falling apart.
-fn fit_address_width(wanted: usize, table_width: u16) -> u16 {
-    let room_each = table_width.saturating_sub(NON_ADDRESS_WIDTH) / 2;
-    let wanted = u16::try_from(wanted).unwrap_or(u16::MAX);
-    wanted.min(room_each).max(MIN_ADDR_WIDTH as u16)
+/// `wanted_addr` is the width that fits every address; the address columns get that much when
+/// there's room, and at least [`MIN_ADDR_WIDTH`] before another column is given up.
+fn socket_layout(table_width: u16, wanted_addr: usize, unix: bool) -> SocketLayout {
+    use SocketColumn::*;
+    let layout = |columns: &[SocketColumn], short_state, process_width| SocketLayout {
+        columns: columns.to_vec(),
+        short_state,
+        addr_width: 0,
+        process_width,
+    };
+
+    if unix {
+        let options = [
+            layout(
+                &[Mark, Kind, State, Path, Pid, Process],
+                false,
+                UNIX_PROCESS_WIDTH,
+            ),
+            layout(
+                &[Mark, Kind, State, Path, Process],
+                false,
+                UNIX_PROCESS_WIDTH,
+            ),
+        ];
+        return options
+            .into_iter()
+            .find(|l| l.room(table_width) >= UNIX_PATH_MIN_WIDTH)
+            .unwrap_or_else(|| {
+                layout(
+                    &[Mark, Kind, State, Path, Process],
+                    true,
+                    NARROW_UNIX_PROCESS_WIDTH,
+                )
+            });
+    }
+
+    let wanted = u16::try_from(wanted_addr).unwrap_or(u16::MAX);
+    let with_addresses = |mut l: SocketLayout, min: u16| {
+        let room_each = l.room(table_width) / 2;
+        (room_each >= min).then(|| {
+            l.addr_width = wanted.min(room_each).max(min);
+            l
+        })
+    };
+    let options = [
+        layout(
+            &[Mark, Proto, State, Local, Remote, Pid, Process],
+            false,
+            PROCESS_MIN_WIDTH,
+        ),
+        layout(
+            &[Mark, State, Local, Remote, Pid, Process],
+            false,
+            PROCESS_MIN_WIDTH,
+        ),
+        layout(
+            &[Mark, State, Local, Remote, Process],
+            false,
+            PROCESS_MIN_WIDTH,
+        ),
+        layout(
+            &[Mark, State, Local, Remote, Process],
+            true,
+            PROCESS_MIN_WIDTH,
+        ),
+    ];
+    options
+        .into_iter()
+        .find_map(|l| with_addresses(l, MIN_ADDR_WIDTH as u16))
+        // Too narrow even for that: give the addresses everything but a short process name.
+        .unwrap_or_else(|| {
+            with_addresses(
+                layout(
+                    &[Mark, State, Local, Remote, Process],
+                    true,
+                    NARROW_PROCESS_MIN_WIDTH,
+                ),
+                1,
+            )
+            .unwrap_or_else(|| {
+                let mut l = layout(&[Mark, State, Local, Remote, Process], true, 1);
+                l.addr_width = 1;
+                l
+            })
+        })
+}
+
+/// A socket's state label, shortened for a narrow STATE column.
+fn state_label(sock: &SocketEntry, short: bool) -> &'static str {
+    match display_state_for_proto(sock.proto, sock.state) {
+        "ESTABLISHED" if short => "ESTAB",
+        "DISCONNECTING" if short => "DISCONN",
+        label => label,
+    }
+}
+
+/// Heading of a socket table column.
+fn socket_heading(column: SocketColumn) -> &'static str {
+    match column {
+        SocketColumn::Mark => "",
+        SocketColumn::Proto => "PROTO",
+        SocketColumn::Kind => "TYPE",
+        SocketColumn::State => "STATE",
+        SocketColumn::Local => "LOCAL",
+        SocketColumn::Remote => "REMOTE",
+        SocketColumn::Path => "PATH",
+        SocketColumn::Pid => "PID",
+        SocketColumn::Process => "PROCESS",
+    }
 }
 
 /// Draws the stateful socket table with selection highlighting and scroll tracking.
@@ -700,13 +888,9 @@ fn render_socket_table(
     snap: &UiSnapshot<'_>,
     table_state: &mut TableState,
 ) {
-    let headings: &[&str] = if snap.unix_view {
-        &["", "TYPE", "STATE", "PATH", "PID", "PROCESS"]
-    } else {
-        &["", "PROTO", "STATE", "LOCAL", "REMOTE", "PID", "PROCESS"]
-    };
-    let header_cells = headings.iter().copied().map(|h| {
-        Cell::from(h).style(
+    let layout = socket_layout(area.width, snap.addr_width, snap.unix_view);
+    let header_cells = layout.columns.iter().map(|&column| {
+        Cell::from(socket_heading(column)).style(
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -715,75 +899,43 @@ fn render_socket_table(
     let header = Row::new(header_cells).height(1);
 
     let rows = snap.sockets.iter().map(|sock| {
-        // Sockets held by the kernel (such as TIME-WAIT) or restricted PIDs may have no match.
-        let pid_str =
-            primary_owner(snap.proc_map, sock.inode).map_or("-".to_string(), |p| p.pid.to_string());
-        let proc_name = owner_label(snap.proc_map, sock.inode).unwrap_or_else(|| "-".to_string());
-
         // Mark connections opened in the last few seconds; their whole row is bold.
-        let (mark, row_style) = if snap.new_sockets.contains(&socket_key(sock)) {
-            (
-                Cell::from("●").style(Style::default().fg(Color::Green)),
-                Style::default().add_modifier(Modifier::BOLD),
-            )
+        let is_new = snap.new_sockets.contains(&socket_key(sock));
+        let row_style = if is_new {
+            Style::default().add_modifier(Modifier::BOLD)
         } else {
-            (Cell::from(""), Style::default())
+            Style::default()
         };
 
-        let state = Cell::from(display_state_for_proto(sock.proto, sock.state))
-            .style(state_style(sock.proto, &sock.state));
-        let cells = if let Some(unix) = &sock.unix {
+        let cells = layout.columns.iter().map(|&column| match column {
+            SocketColumn::Mark if is_new => {
+                Cell::from("●").style(Style::default().fg(Color::Green))
+            }
+            SocketColumn::Mark => Cell::from(""),
+            SocketColumn::Proto => Cell::from(sock.proto),
+            SocketColumn::Kind => Cell::from(sock.unix.as_ref().map_or("-", |u| u.kind.as_str())),
+            SocketColumn::State => Cell::from(state_label(sock, layout.short_state))
+                .style(state_style(sock.proto, &sock.state)),
+            SocketColumn::Local => Cell::from(format_socket_addr(sock.local_addr)),
+            SocketColumn::Remote => Cell::from(format_socket_addr(sock.remote_addr)),
             // Unnamed sockets (most client ends) have no path.
-            let path = match &unix.path {
-                Some(path) => Cell::from(path.as_str()),
+            SocketColumn::Path => match sock.unix.as_ref().and_then(|u| u.path.as_deref()) {
+                Some(path) => Cell::from(path.to_string()),
                 None => Cell::from("-").style(Style::default().fg(Color::DarkGray)),
-            };
-            vec![
-                mark,
-                Cell::from(unix.kind.as_str()),
-                state,
-                path,
-                Cell::from(pid_str),
-                Cell::from(proc_name),
-            ]
-        } else {
-            vec![
-                mark,
-                Cell::from(sock.proto),
-                state,
-                Cell::from(format_socket_addr(sock.local_addr)),
-                Cell::from(format_socket_addr(sock.remote_addr)),
-                Cell::from(pid_str),
-                Cell::from(proc_name),
-            ]
-        };
-        Row::new(cells).style(row_style)
+            },
+            // Sockets held by the kernel (such as TIME-WAIT) or restricted PIDs may have no match.
+            SocketColumn::Pid => Cell::from(
+                primary_owner(snap.proc_map, sock.inode)
+                    .map_or("-".to_string(), |p| p.pid.to_string()),
+            ),
+            SocketColumn::Process => Cell::from(
+                owner_label(snap.proc_map, sock.inode).unwrap_or_else(|| "-".to_string()),
+            ),
+        });
+        Row::new(cells.collect::<Vec<_>>()).style(row_style)
     });
 
-    let widths = if snap.unix_view {
-        // The path takes whatever the other columns leave; long paths are cut at the end.
-        vec![
-            Constraint::Length(NEW_MARK_WIDTH),
-            Constraint::Length(UNIX_KIND_WIDTH as u16),
-            Constraint::Length(STATE_WIDTH),
-            Constraint::Fill(1),
-            Constraint::Length(PID_WIDTH),
-            Constraint::Length(UNIX_PROCESS_WIDTH),
-        ]
-    } else {
-        let addr_width = fit_address_width(snap.addr_width, area.width);
-        vec![
-            Constraint::Length(NEW_MARK_WIDTH),
-            Constraint::Length(PROTO_WIDTH),
-            Constraint::Length(STATE_WIDTH),
-            Constraint::Length(addr_width),
-            Constraint::Length(addr_width),
-            Constraint::Length(PID_WIDTH),
-            Constraint::Min(PROCESS_MIN_WIDTH),
-        ]
-    };
-
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, layout.constraints())
         .header(header)
         .block(
             Block::default()
@@ -1241,23 +1393,127 @@ mod tests {
     }
 
     #[test]
-    fn address_columns_fit_the_terminal() {
+    fn socket_table_gives_up_whole_columns_when_narrow() {
         use crate::net_sockets::MAX_ADDR_WIDTH;
+        use SocketColumn::*;
+        let columns = |width, unix| socket_layout(width, MIN_ADDR_WIDTH, unix).columns;
 
-        // Wide terminal: the full wanted width.
-        assert_eq!(fit_address_width(30, 200), 30);
+        // Wide terminal: every column, and addresses as wide as they need.
+        assert_eq!(socket_layout(200, 30, false).addr_width, 30);
         assert_eq!(
-            fit_address_width(MAX_ADDR_WIDTH, 200),
+            socket_layout(200, MAX_ADDR_WIDTH, false).addr_width,
             MAX_ADDR_WIDTH as u16
         );
+        // 120 columns leaves (120 - 52) / 2 = 34 per address column, still with every column.
+        let at_120 = socket_layout(120, MAX_ADDR_WIDTH, false);
+        assert_eq!(at_120.addr_width, 34);
+        assert_eq!(
+            at_120.columns,
+            [Mark, Proto, State, Local, Remote, Pid, Process]
+        );
 
-        // 120 columns leaves (120 - 52) / 2 = 34 per address column.
-        assert_eq!(fit_address_width(MAX_ADDR_WIDTH, 120), 34);
-        assert_eq!(fit_address_width(30, 120), 30);
+        // Each step gives up a column exactly when the IPv4 width (22) no longer fits.
+        assert_eq!(
+            columns(96, false),
+            [Mark, Proto, State, Local, Remote, Pid, Process]
+        );
+        assert_eq!(
+            columns(95, false),
+            [Mark, State, Local, Remote, Pid, Process]
+        );
+        assert_eq!(
+            columns(88, false),
+            [Mark, State, Local, Remote, Pid, Process]
+        );
+        assert_eq!(columns(87, false), [Mark, State, Local, Remote, Process]);
+        assert!(!socket_layout(78, MIN_ADDR_WIDTH, false).short_state);
+        assert!(socket_layout(77, MIN_ADDR_WIDTH, false).short_state);
 
-        // Too narrow even for IPv4: fall back to the original 22.
-        assert_eq!(fit_address_width(MAX_ADDR_WIDTH, 60), MIN_ADDR_WIDTH as u16);
-        assert_eq!(fit_address_width(MIN_ADDR_WIDTH, 0), MIN_ADDR_WIDTH as u16);
+        // 65 columns: the addresses get 19 each, enough for `192.168.2.102:44276`.
+        let at_65 = socket_layout(65, MIN_ADDR_WIDTH, false);
+        assert_eq!(at_65.addr_width, 19);
+        assert_eq!(at_65.process_width, NARROW_PROCESS_MIN_WIDTH);
+
+        // Unix view: PID goes first, then the long state names and the shared count.
+        assert_eq!(columns(82, true), [Mark, Kind, State, Path, Pid, Process]);
+        assert_eq!(columns(81, true), [Mark, Kind, State, Path, Process]);
+        assert!(!socket_layout(72, 0, true).short_state);
+        let narrow_unix = socket_layout(71, 0, true);
+        assert!(narrow_unix.short_state);
+        assert_eq!(narrow_unix.process_width, NARROW_UNIX_PROCESS_WIDTH);
+    }
+
+    #[test]
+    fn narrow_socket_table_keeps_full_addresses() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let sock = SocketEntry {
+            proto: "tcp",
+            local_addr: "192.168.2.102:44276".parse().unwrap(),
+            remote_addr: "35.186.224.24:443".parse().unwrap(),
+            state: TcpState::Established,
+            uid: Some(1000),
+            inode: 7,
+            tx_queue: 0,
+            rx_queue: 0,
+            unix: None,
+        };
+        let proc_map = HashMap::from([(
+            7,
+            vec![ProcessInfo {
+                pid: 23565,
+                name: "Discord".to_string(),
+                cmdline: None,
+            }],
+        )]);
+        let user_names = HashMap::new();
+        let new_sockets = HashSet::new();
+        let snap = UiSnapshot {
+            sockets: std::slice::from_ref(&sock),
+            proc_map: &proc_map,
+            user_names: &user_names,
+            interval_ms: 1000,
+            paused: false,
+            filter_label: "ALL",
+            proto_label: "ALL",
+            sort_label: "DEFAULT",
+            search_query: "",
+            searching: false,
+            show_inspector: false,
+            selected_socket: None,
+            refresh_error: None,
+            addr_width: MIN_ADDR_WIDTH,
+            hidden_owner_hint: None,
+            as_root: false,
+            new_sockets: &new_sockets,
+            groups: None,
+            selected_group: None,
+            owner_filter: None,
+            no_color: false,
+            notice: None,
+            unix_view: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(65, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_socket_table(frame, frame.area(), &snap, &mut TableState::default());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let line = |y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        };
+        let (header, row) = (line(1), line(2));
+        assert!(
+            !header.contains("PROTO") && !header.contains(" PID"),
+            "{header}"
+        );
+        assert!(row.contains("ESTAB "), "{row}");
+        assert!(row.contains("192.168.2.102:44276"), "{row}");
+        assert!(row.contains("35.186.224.24:443"), "{row}");
+        assert!(row.contains("Discord"), "{row}");
     }
 
     #[test]
