@@ -13,9 +13,9 @@
 
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
-use crate::net_sockets::{SocketEntry, display_state_for_proto};
+use crate::net_sockets::{SocketEntry, display_ip, display_state_for_proto};
 use crate::proc_map::{InodeMap, ProcessInfo, count_hidden_owners};
 
 /// Appends `value` to `out` as a quoted JSON string, escaping as RFC 8259 requires.
@@ -49,16 +49,8 @@ fn push_optional_string(out: &mut String, value: Option<&str>) {
     }
 }
 
-/// Returns the IP address as shown in the table: IPv4-mapped IPv6 (`::ffff:a.b.c.d`) becomes
-/// plain IPv4, so `jq` filters on an IPv4 address match both kinds of socket.
-fn display_ip(addr: SocketAddr) -> IpAddr {
-    match addr.ip() {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        ip => ip,
-    }
-}
-
-/// Appends an endpoint as `{"address": "...", "port": N}`.
+/// Appends an endpoint as `{"address": "...", "port": N}`. The address is shown as in the
+/// table (see [`display_ip`]), so `jq` filters on an IPv4 address match both kinds of socket.
 fn push_endpoint(out: &mut String, addr: SocketAddr) {
     out.push_str("{\"address\": ");
     push_string(out, &display_ip(addr).to_string());

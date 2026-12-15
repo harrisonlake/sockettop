@@ -4,6 +4,7 @@
 //! `crossterm` terminal view with filtering, sorting, scrolling, inspector toggle,
 //! and pause controls.
 
+mod groups;
 mod json;
 mod net_sockets;
 mod proc_map;
@@ -27,6 +28,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
 
+use groups::{GroupKey, ProcessGroup, format_group_table, group_by_process};
 use net_sockets::{
     SocketEntry, SocketKey, TcpState, address_column_width, display_state_for_proto,
     format_socket_addr, parse_proc_net_tcp, parse_proc_net_tcp6, parse_proc_net_udp,
@@ -69,10 +71,13 @@ impl Default for CliConfig {
 
 /// Usage text printed by `--help` (stdout) and after invalid arguments (stderr).
 const USAGE: &str = "\
-usage: socktop [--once | --json] [--proto <p>] [--state <s>] [--search <text>] [--interval-ms <ms>]
+usage: socktop [--once | --json] [--group] [--proto <p>] [--state <s>] [--search <text>]
+               [--interval-ms <ms>]
 
   --once              print one plain-text snapshot to stdout and exit
   --json              print one snapshot as JSON to stdout and exit
+  --group             one row per process with its socket counts (with --once, or the starting
+                      view; P switches views in the interactive view)
   --proto <p>         show only all, tcp, or udp sockets
   --state <s>         show only all, established, listen, close-wait, time-wait, or unconn sockets
   --search <text>     show only sockets matching text: process, PID, address, port, protocol, or state
@@ -377,6 +382,7 @@ where
                 })?;
             }
             "--search" => cfg.view.search_query = flag_value(&mut iter, "--search")?,
+            "--group" => cfg.view.grouped = true,
             "--interval-ms" => {
                 let val = flag_value(&mut iter, "--interval-ms")?;
                 let parsed = val
@@ -399,6 +405,13 @@ where
             }
             other => return Err(format!("unknown argument '{other}'\n{USAGE}")),
         }
+    }
+
+    // JSON keeps one stable shape, one object per socket; group it with jq instead.
+    if cfg.json && cfg.view.grouped {
+        return Err(
+            "--group cannot be combined with --json (group the sockets with jq)".to_string(),
+        );
     }
 
     // Reject combinations that can never match, such as `--proto udp --state listen`, rather
@@ -465,15 +478,27 @@ fn filtered_snapshot(
         view.proto_filter,
         &view.search_query,
     );
+    if let Some(owner) = view.owner_filter {
+        visible.retain(|entry| owner_key(proc_map, entry) == owner);
+    }
     sort_sockets(&mut visible, proc_map, view.sort_mode);
     visible
+}
+
+/// The process group a socket belongs to: its primary owner's PID, or `None` without an owner.
+fn owner_key(proc_map: &InodeMap, entry: &SocketEntry) -> GroupKey {
+    primary_owner(proc_map, entry.inode).map(|p| p.pid)
 }
 
 /// Prints a single plain-text snapshot to stdout.
 fn print_once(view: &ViewOptions) -> io::Result<()> {
     let proc_map = build_inode_map()?;
     let sockets = filtered_snapshot(&load_all_sockets()?, &proc_map, view);
-    let rendered = format_socket_table(&sockets, &proc_map);
+    let rendered = if view.grouped {
+        format_group_table(&group_by_process(&sockets, &proc_map))
+    } else {
+        format_socket_table(&sockets, &proc_map)
+    };
 
     // Lock stdout for a single buffered write and flush before exiting.
     let mut stdout = io::stdout().lock();
@@ -631,6 +656,10 @@ struct ViewOptions {
     search_query: String,
     /// Active sort mode (`s`).
     sort_mode: SortMode,
+    /// Shows one row per process instead of one per socket (`P`, `--group`).
+    grouped: bool,
+    /// Narrows the socket list to one process's sockets (`Enter` on a process; `Esc` clears).
+    owner_filter: Option<GroupKey>,
 }
 
 impl Default for ViewOptions {
@@ -641,6 +670,8 @@ impl Default for ViewOptions {
             proto_filter: ProtoFilter::All,
             search_query: String::new(),
             sort_mode: SortMode::None,
+            grouped: false,
+            owner_filter: None,
         }
     }
 }
@@ -663,14 +694,7 @@ fn refresh_visible_sockets(
         .and_then(|idx| previous.get(idx))
         .map(socket_key);
 
-    let mut visible = apply_filters(
-        all_sockets,
-        proc_map,
-        view.state_filter,
-        view.proto_filter,
-        &view.search_query,
-    );
-    sort_sockets(&mut visible, proc_map, view.sort_mode);
+    let visible = filtered_snapshot(all_sockets, proc_map, view);
 
     let new_pos =
         selected_key.and_then(|key| visible.iter().position(|entry| socket_key(entry) == key));
@@ -680,6 +704,74 @@ fn refresh_visible_sockets(
         None => clamp_selection(table_state, visible.len()),
     }
     visible
+}
+
+/// Where to put the cursor after switching between the socket and process views.
+enum Reselect {
+    /// On this process's row in the process view.
+    Group(GroupKey),
+    /// On the first socket this process owns, in the socket view.
+    FirstOwnedBy(GroupKey),
+    /// On the first row.
+    First,
+}
+
+/// Rebuilds the visible sockets and, in the process view, the process groups, keeping the cursor
+/// on the same socket or process when it is still there.
+fn rebuild_view(
+    all_sockets: &[SocketEntry],
+    proc_map: &InodeMap,
+    view: &ViewOptions,
+    sockets: &mut Vec<SocketEntry>,
+    groups: &mut Vec<ProcessGroup>,
+    table_state: &mut TableState,
+) {
+    if view.grouped {
+        let selected = table_state
+            .selected()
+            .and_then(|idx| groups.get(idx))
+            .map(ProcessGroup::key);
+        *sockets = filtered_snapshot(all_sockets, proc_map, view);
+        *groups = group_by_process(sockets, proc_map);
+        select_group(table_state, groups, selected);
+    } else {
+        *sockets = refresh_visible_sockets(all_sockets, proc_map, view, sockets, table_state);
+        groups.clear();
+    }
+}
+
+/// Selects the row of the process `key`, or keeps the cursor in bounds when it is gone.
+fn select_group(table_state: &mut TableState, groups: &[ProcessGroup], key: Option<GroupKey>) {
+    match key.and_then(|k| groups.iter().position(|g| g.key() == k)) {
+        Some(pos) => table_state.select(Some(pos)),
+        None => clamp_selection(table_state, groups.len()),
+    }
+}
+
+/// Moves the cursor as `reselect` asks after a switch between views.
+fn apply_reselect(
+    reselect: Reselect,
+    table_state: &mut TableState,
+    sockets: &[SocketEntry],
+    groups: &[ProcessGroup],
+    proc_map: &InodeMap,
+) {
+    match reselect {
+        Reselect::Group(key) => select_group(table_state, groups, Some(key)),
+        Reselect::FirstOwnedBy(key) => {
+            let pos = sockets.iter().position(|s| owner_key(proc_map, s) == key);
+            table_state.select(pos.or((!sockets.is_empty()).then_some(0)));
+        }
+        Reselect::First => table_state.select((!sockets.is_empty()).then_some(0)),
+    }
+}
+
+/// Header label for a process the socket list is narrowed to, such as `firefox (3795)`.
+fn owner_filter_label(group: &ProcessGroup) -> String {
+    match group.pid {
+        Some(pid) => format!("{} ({pid})", group.name),
+        None => "(no owner)".to_string(),
+    }
 }
 
 /// Reads all socket tables and the inode-to-process map in one go.
@@ -771,15 +863,29 @@ fn event_loop(
     let as_root = users::running_as_root();
     let mut new_sockets = NewSockets::new(&all_sockets);
 
-    let mut visible_sockets =
-        refresh_visible_sockets(&all_sockets, &proc_map, &view, &[], &mut table_state);
+    let mut visible_sockets = Vec::new();
+    // One row per process in the `P` view; empty in the socket view.
+    let mut visible_groups: Vec<ProcessGroup> = Vec::new();
+    // Header label for the process the socket list is narrowed to after `Enter`.
+    let mut owner_label: Option<String> = None;
+    rebuild_view(
+        &all_sockets,
+        &proc_map,
+        &view,
+        &mut visible_sockets,
+        &mut visible_groups,
+        &mut table_state,
+    );
 
     loop {
         let highlighted = new_sockets.highlighted(Instant::now());
         terminal.draw(|frame| {
-            let selected_socket = table_state
-                .selected()
-                .and_then(|idx| visible_sockets.get(idx));
+            let selected = table_state.selected();
+            let (selected_socket, selected_group) = if view.grouped {
+                (None, selected.and_then(|idx| visible_groups.get(idx)))
+            } else {
+                (selected.and_then(|idx| visible_sockets.get(idx)), None)
+            };
 
             let snap = UiSnapshot {
                 sockets: &visible_sockets,
@@ -804,6 +910,9 @@ fn event_loop(
                 ),
                 as_root,
                 new_sockets: &highlighted,
+                groups: view.grouped.then_some(visible_groups.as_slice()),
+                selected_group,
+                owner_filter: owner_label.as_deref(),
             };
             table_layout = draw_ui(frame, &snap, &mut table_state);
         })?;
@@ -811,6 +920,13 @@ fn event_loop(
         // Poll only for the remaining time until the next scheduled refresh tick.
         let elapsed = last_tick.elapsed();
         let timeout = interval.saturating_sub(elapsed);
+
+        // Rows in the current view, for moving the cursor.
+        let row_count = if view.grouped {
+            visible_groups.len()
+        } else {
+            visible_sockets.len()
+        };
 
         let event = if event::poll(timeout)? {
             Some(event::read()?)
@@ -822,16 +938,16 @@ fn event_loop(
         if let Some(Event::Mouse(mouse)) = event {
             match mouse.kind {
                 MouseEventKind::ScrollDown => {
-                    move_selection(&mut table_state, visible_sockets.len(), MOUSE_SCROLL_ROWS);
+                    move_selection(&mut table_state, row_count, MOUSE_SCROLL_ROWS);
                 }
                 MouseEventKind::ScrollUp => {
-                    move_selection(&mut table_state, visible_sockets.len(), -MOUSE_SCROLL_ROWS);
+                    move_selection(&mut table_state, row_count, -MOUSE_SCROLL_ROWS);
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some(index) = clicked_row(
                         table_layout.area,
                         table_state.offset(),
-                        visible_sockets.len(),
+                        row_count,
                         mouse.column,
                         mouse.row,
                     ) {
@@ -847,6 +963,8 @@ fn event_loop(
         {
             // Set by any key that changes filters, search, or sort so rows are rebuilt once below.
             let mut view_changed = false;
+            // Where the cursor goes after switching between the socket and process views.
+            let mut reselect: Option<Reselect> = None;
 
             if searching {
                 // Route keystrokes to search input editing while `/` search mode is active.
@@ -883,6 +1001,49 @@ fn event_loop(
                         view.search_query.clear();
                         view_changed = true;
                     }
+                    // After `Enter` on a process, `Esc` goes back to all sockets.
+                    KeyCode::Esc if view.owner_filter.is_some() => {
+                        view.owner_filter = None;
+                        owner_label = None;
+                        view_changed = true;
+                    }
+                    // `P` switches between one row per socket and one row per process.
+                    KeyCode::Char('P') => {
+                        if view.grouped {
+                            let key = table_state
+                                .selected()
+                                .and_then(|idx| visible_groups.get(idx))
+                                .map(ProcessGroup::key);
+                            view.grouped = false;
+                            reselect = Some(key.map_or(Reselect::First, Reselect::FirstOwnedBy));
+                        } else {
+                            // Open the process view on the selected socket's process.
+                            let key = table_state
+                                .selected()
+                                .and_then(|idx| visible_sockets.get(idx))
+                                .map(|entry| owner_key(&proc_map, entry));
+                            view.grouped = true;
+                            view.owner_filter = None;
+                            owner_label = None;
+                            reselect = key.map(Reselect::Group);
+                        }
+                        table_state.select(None);
+                        view_changed = true;
+                    }
+                    // `Enter` on a process lists just its sockets.
+                    KeyCode::Enter if view.grouped => {
+                        if let Some(group) = table_state
+                            .selected()
+                            .and_then(|idx| visible_groups.get(idx))
+                        {
+                            view.owner_filter = Some(group.key());
+                            owner_label = Some(owner_filter_label(group));
+                            view.grouped = false;
+                            reselect = Some(Reselect::First);
+                            table_state.select(None);
+                            view_changed = true;
+                        }
+                    }
                     KeyCode::Char(' ') => paused = !paused,
                     KeyCode::Char('f') => {
                         view.state_filter = view.state_filter.next_for_proto(view.proto_filter);
@@ -893,38 +1054,39 @@ fn event_loop(
                         view.state_filter = view.state_filter.sanitize_for_proto(view.proto_filter);
                         view_changed = true;
                     }
-                    KeyCode::Char('s') => {
+                    // The process view is always sorted by socket count.
+                    KeyCode::Char('s') if !view.grouped => {
                         view.sort_mode = view.sort_mode.next();
                         view_changed = true;
                     }
                     // `k` moves up and `j` moves down, as in vim and less.
                     KeyCode::Up | KeyCode::Char('k') => {
-                        move_selection(&mut table_state, visible_sockets.len(), -1);
+                        move_selection(&mut table_state, row_count, -1);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        move_selection(&mut table_state, visible_sockets.len(), 1);
+                        move_selection(&mut table_state, row_count, 1);
                     }
                     KeyCode::PageUp => {
                         move_selection(
                             &mut table_state,
-                            visible_sockets.len(),
+                            row_count,
                             -(table_layout.page_rows as isize),
                         );
                     }
                     KeyCode::PageDown => {
                         move_selection(
                             &mut table_state,
-                            visible_sockets.len(),
+                            row_count,
                             table_layout.page_rows as isize,
                         );
                     }
                     // Jump by the full row count; `move_selection` clamps to the first or last row.
                     KeyCode::Home | KeyCode::Char('g') => {
-                        let len = visible_sockets.len();
+                        let len = row_count;
                         move_selection(&mut table_state, len, -(len as isize));
                     }
                     KeyCode::End | KeyCode::Char('G') => {
-                        let len = visible_sockets.len();
+                        let len = row_count;
                         move_selection(&mut table_state, len, len as isize);
                     }
                     KeyCode::Char('i') => {
@@ -935,13 +1097,23 @@ fn event_loop(
             }
 
             if view_changed {
-                visible_sockets = refresh_visible_sockets(
+                rebuild_view(
                     &all_sockets,
                     &proc_map,
                     &view,
-                    &visible_sockets,
+                    &mut visible_sockets,
+                    &mut visible_groups,
                     &mut table_state,
                 );
+                if let Some(reselect) = reselect {
+                    apply_reselect(
+                        reselect,
+                        &mut table_state,
+                        &visible_sockets,
+                        &visible_groups,
+                        &proc_map,
+                    );
+                }
             }
         }
 
@@ -956,11 +1128,12 @@ fn event_loop(
                         refresh_error = None;
                         addr_width = addr_width.max(address_column_width(&all_sockets));
                         new_sockets.update(&all_sockets, Instant::now());
-                        visible_sockets = refresh_visible_sockets(
+                        rebuild_view(
                             &all_sockets,
                             &proc_map,
                             &view,
-                            &visible_sockets,
+                            &mut visible_sockets,
+                            &mut visible_groups,
                             &mut table_state,
                         );
                     }
@@ -1125,6 +1298,141 @@ mod tests {
         assert_eq!(cfg.view.state_filter, SocketFilter::Unconn);
         let cfg = parse_args(args(&["--state", "time-wait"])).unwrap();
         assert_eq!(cfg.view.state_filter, SocketFilter::TimeWait);
+    }
+
+    #[test]
+    fn parses_group_flag_and_refuses_it_with_json() {
+        let cfg = parse_args(args(&["--once", "--group"])).unwrap();
+        assert!(cfg.view.grouped);
+        let err = parse_args(args(&["--json", "--group"])).unwrap_err();
+        assert!(
+            err.contains("--group cannot be combined with --json"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn owner_filter_keeps_one_processs_sockets() {
+        let sockets = vec![
+            sample_socket(80, TcpState::Listen, 1),
+            sample_socket(443, TcpState::Listen, 2),
+            sample_socket(8080, TcpState::Listen, 3),
+        ];
+        let mut map: InodeMap = HashMap::new();
+        let nginx = ProcessInfo {
+            pid: 10,
+            name: "nginx".to_string(),
+            cmdline: None,
+        };
+        map.insert(1, vec![nginx.clone()]);
+        map.insert(2, vec![nginx]);
+
+        let view = ViewOptions {
+            owner_filter: Some(Some(10)),
+            ..ViewOptions::default()
+        };
+        let ports: Vec<u16> = filtered_snapshot(&sockets, &map, &view)
+            .iter()
+            .map(|s| s.local_addr.port())
+            .collect();
+        assert_eq!(ports, [80, 443]);
+
+        // `None` picks the sockets without a readable owner.
+        let view = ViewOptions {
+            owner_filter: Some(None),
+            ..ViewOptions::default()
+        };
+        assert_eq!(filtered_snapshot(&sockets, &map, &view).len(), 1);
+    }
+
+    #[test]
+    fn switching_views_keeps_the_cursor_on_the_same_process() {
+        let sockets = vec![
+            sample_socket(80, TcpState::Listen, 1),
+            sample_socket(443, TcpState::Listen, 2),
+            sample_socket(22, TcpState::Listen, 3),
+        ];
+        let mut map: InodeMap = HashMap::new();
+        let proc_ = |pid, name: &str| ProcessInfo {
+            pid,
+            name: name.to_string(),
+            cmdline: None,
+        };
+        map.insert(1, vec![proc_(10, "nginx")]);
+        map.insert(2, vec![proc_(10, "nginx")]);
+        map.insert(3, vec![proc_(20, "sshd")]);
+
+        let mut view = ViewOptions {
+            grouped: true,
+            ..ViewOptions::default()
+        };
+        let (mut visible, mut groups, mut state) = (Vec::new(), Vec::new(), TableState::default());
+        rebuild_view(&sockets, &map, &view, &mut visible, &mut groups, &mut state);
+        // nginx has two sockets, so it comes first.
+        assert_eq!(
+            groups.iter().map(|g| g.key()).collect::<Vec<_>>(),
+            [Some(10), Some(20)]
+        );
+
+        // The cursor follows sshd when its socket count changes the order.
+        state.select(Some(1));
+        let more_sshd = [
+            sockets.clone(),
+            vec![
+                sample_socket(2222, TcpState::Listen, 4),
+                sample_socket(2223, TcpState::Listen, 5),
+            ],
+        ]
+        .concat();
+        map.insert(4, vec![proc_(20, "sshd")]);
+        map.insert(5, vec![proc_(20, "sshd")]);
+        rebuild_view(
+            &more_sshd,
+            &map,
+            &view,
+            &mut visible,
+            &mut groups,
+            &mut state,
+        );
+        assert_eq!(groups[0].key(), Some(20));
+        assert_eq!(state.selected(), Some(0));
+
+        // `Enter` on nginx lists only its sockets, cursor on the first.
+        view.grouped = false;
+        view.owner_filter = Some(Some(10));
+        state.select(None);
+        rebuild_view(
+            &more_sshd,
+            &map,
+            &view,
+            &mut visible,
+            &mut groups,
+            &mut state,
+        );
+        apply_reselect(Reselect::First, &mut state, &visible, &groups, &map);
+        assert_eq!(visible.len(), 2);
+        assert_eq!(state.selected(), Some(0));
+        assert!(groups.is_empty());
+
+        // `P` back from all sockets lands on sshd's first socket.
+        view.owner_filter = None;
+        state.select(None);
+        rebuild_view(
+            &more_sshd,
+            &map,
+            &view,
+            &mut visible,
+            &mut groups,
+            &mut state,
+        );
+        apply_reselect(
+            Reselect::FirstOwnedBy(Some(20)),
+            &mut state,
+            &visible,
+            &groups,
+            &map,
+        );
+        assert_eq!(visible[state.selected().unwrap()].local_addr.port(), 22);
     }
 
     #[test]

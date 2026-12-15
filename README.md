@@ -11,6 +11,7 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **Protocol & State Coverage:** Monitors `tcp`, `tcp6`, `udp`, and `udp6` sockets, decoding little-endian hex addresses/ports and formatting unconnected UDP sockets as `UNCONN`.
 * **Fits Long IPv6 Addresses:** The `LOCAL` and `REMOTE` columns widen to fit the longest address (up to 47 characters, a full IPv6 address with port). In the TUI they only grow during a session, so the table does not jump sideways as connections come and go, and they never squeeze out the `PROCESS` column on narrower terminals.
 * **Live Filtering, Search & Sorting:** Cycle state filters (`f`), filter by protocol (`p`), search interactively (`/`) across process names, PIDs, IP addresses, exact ports, protocol, and state, and sort (`s`) by local port, remote port, or PID.
+* **Group by Process (`P`):** Switch to one row per process with its socket count, TCP/UDP split, listeners, established connections, and number of remote hosts, busiest first. The inspector shows the process's command, user, the addresses it listens on, and the hosts it talks to most. `Enter` lists just that process's sockets and `Esc` goes back. Sockets with no readable owner are grouped last as `(no owner)`. `--group` starts in this view, or prints it with `--once`.
 * **Filter Flags:** `--proto`, `--state`, and `--search` filter `--once` and `--json` output, and set where the interactive view starts (`socktop --search nginx` opens already filtered). Combinations that can never match, such as `--proto udp --state listen`, are refused with an explanation.
 * **New Connections Highlighted:** Connections opened since the previous refresh are marked with a green `●` and shown in bold for three seconds. Sockets already open at launch are not marked.
 * **Mouse Support:** The scroll wheel moves the selection three rows at a time, and clicking a row selects it. Hold `Shift` to select text with the mouse as usual.
@@ -23,12 +24,13 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 
 ## Architecture
 
-`socktop` is organized into six focused modules:
+`socktop` is organized into seven focused modules:
 
 * **`src/main.rs`:** Parses CLI flags (`--once`, `--json`, the filter flags, `--interval-ms`, `--version`, `--help`), tracks newly opened connections, handles keyboard and mouse input, manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
 * **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
 * **`src/proc_map.rs`:** Walks `/proc/<pid>/fd` to parse `socket:[<inode>]` symlinks and reads `/proc/<pid>/comm` and `/proc/<pid>/cmdline`, building an inode-to-owners lookup map (every `ProcessInfo` holding the socket, lowest PID first) while tolerating exiting or restricted processes.
 * **`src/users.rs`:** Detects whether `socktop` runs as root, and parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
+* **`src/groups.rs`:** Groups sockets by owning process for the `P` view and `--once --group`: per-process counts, listening addresses, and remote hosts.
 * **`src/json.rs`:** Formats a snapshot as JSON for `--json`, written by hand (with full string escaping) to keep `socktop` at two dependencies.
 * **`src/ui.rs`:** Renders the status header, scrollable socket table, optional `[i]` socket inspector pane, and context-sensitive footer using `ratatui`.
 
@@ -69,6 +71,9 @@ cargo run -- --once --proto tcp --state listen
 
 # Start the interactive view already searching for nginx
 cargo run -- --search nginx
+
+# One row per process with its socket counts
+cargo run -- --once --group
 
 # Show the version
 cargo run -- --version
@@ -125,8 +130,11 @@ git push origin master v0.2.1
 | `/` | Normal | Enter live search mode |
 | `f` | Normal | Cycle socket state filter (adapted to active protocol filter) |
 | `p` | Normal | Cycle protocol filter (`ALL` -> `TCP` -> `UDP`) |
-| `s` | Normal | Cycle sort mode (`DEFAULT` -> `LOCAL-PORT` -> `REMOTE-PORT` -> `PID`) |
-| `i` | Normal | Toggle the socket details inspector pane |
+| `s` | Sockets | Cycle sort mode (`DEFAULT` -> `LOCAL-PORT` -> `REMOTE-PORT` -> `PID`); the process view is always sorted by socket count |
+| `P` | Normal | Switch between one row per socket and one row per process |
+| `Enter` | Processes | List the selected process's sockets |
+| `Esc` | Normal | Go back to all sockets after `Enter` on a process |
+| `i` | Normal | Toggle the socket or process details inspector pane |
 | `Space` | Normal | Pause or resume `/proc` polling |
 | `Esc` | Normal | Clear active search query (when non-empty) |
 | `q` or `Ctrl+C` | Normal | Quit `socktop` and restore terminal state |

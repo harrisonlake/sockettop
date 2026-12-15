@@ -5,8 +5,17 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
+
+/// Returns the IP address as shown in the table: IPv4-mapped IPv6 (`::ffff:a.b.c.d`) becomes
+/// plain IPv4.
+pub fn display_ip(addr: SocketAddr) -> IpAddr {
+    match addr.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        ip => ip,
+    }
+}
 
 /// Formats a `SocketAddr`, unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`) as `a.b.c.d:port`.
 pub fn format_socket_addr(addr: SocketAddr) -> String {

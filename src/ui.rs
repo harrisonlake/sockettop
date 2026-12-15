@@ -11,6 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 
+use crate::groups::ProcessGroup;
 use crate::net_sockets::{
     MIN_ADDR_WIDTH, SocketEntry, SocketKey, TcpState, display_state_for_proto, format_socket_addr,
     socket_key,
@@ -55,6 +56,12 @@ pub struct UiSnapshot<'a> {
     pub as_root: bool,
     /// Connections opened in the last few seconds, marked with a dot and shown in bold.
     pub new_sockets: &'a HashSet<SocketKey>,
+    /// Process groups when the `P` view is on (one row per process); `None` shows sockets.
+    pub groups: Option<&'a [ProcessGroup]>,
+    /// Currently highlighted process group in the `P` view.
+    pub selected_group: Option<&'a ProcessGroup>,
+    /// Header label for the process the socket list is narrowed to (after `Enter` on a group).
+    pub owner_filter: Option<&'a str>,
 }
 
 /// Returns cell styling for a socket state, distinguishing UDP `UNCONN` from TCP states.
@@ -77,10 +84,6 @@ fn state_style(proto: &str, state: &TcpState) -> Style {
     }
 }
 
-/// Renders the header summary, scrollable socket table, optional inspector, and keybind footer.
-///
-/// Returns how many table rows fit on screen, which the event loop uses as the page size for
-/// `PgUp` / `PgDn`.
 /// Where the socket table was drawn, for paging and mouse clicks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TableLayout {
@@ -107,6 +110,9 @@ pub fn clicked_row(table: Rect, offset: usize, len: usize, column: u16, row: u16
     (index < len).then_some(index)
 }
 
+/// Renders the header summary, the socket or process table, optional inspector, and key hints.
+///
+/// Returns where the table was drawn, which the event loop uses for paging and mouse clicks.
 pub fn draw_ui(
     frame: &mut Frame,
     snap: &UiSnapshot<'_>,
@@ -115,6 +121,8 @@ pub fn draw_ui(
     // Wrap the key hints first: on narrow terminals the footer grows instead of cutting them off.
     let hints = if snap.searching {
         SEARCH_HINTS
+    } else if snap.groups.is_some() {
+        GROUP_HINTS
     } else {
         NORMAL_HINTS
     };
@@ -135,7 +143,11 @@ pub fn draw_ui(
 
     let table_area = if snap.show_inspector {
         // Size the inspector to its content (plus borders), but never more than half the body.
-        let lines = inspector_lines(snap);
+        let lines = if snap.groups.is_some() {
+            group_inspector_lines(snap)
+        } else {
+            inspector_lines(snap)
+        };
         let max_height = outer[1].height / 2;
         let inspector_height = (lines.len() as u16 + 2).min(max_height);
         let body = Layout::default()
@@ -143,12 +155,15 @@ pub fn draw_ui(
             .constraints([Constraint::Min(0), Constraint::Length(inspector_height)])
             .split(outer[1]);
 
-        render_inspector(frame, body[1], lines);
+        render_inspector(frame, body[1], lines, snap.groups.is_some());
         body[0]
     } else {
         outer[1]
     };
-    render_socket_table(frame, table_area, snap, table_state);
+    match snap.groups {
+        Some(groups) => render_group_table(frame, table_area, snap, groups, table_state),
+        None => render_socket_table(frame, table_area, snap, table_state),
+    }
 
     render_footer(frame, outer[2], footer_lines);
 
@@ -294,13 +309,109 @@ fn inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
     lines
 }
 
-/// Renders the `[i]` inspector pane from lines built by [`inspector_lines`].
-fn render_inspector(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
-    let inspector = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Socket Details [i]"),
-    );
+/// Most listening addresses and remote hosts the process inspector lists before a count.
+const MAX_LISTED_ADDRESSES: usize = 6;
+
+/// Joins up to [`MAX_LISTED_ADDRESSES`] items, ending with `… and N more` when there are more.
+fn join_limited(items: Vec<String>) -> String {
+    let extra = items.len().saturating_sub(MAX_LISTED_ADDRESSES);
+    let mut text = items
+        .into_iter()
+        .take(MAX_LISTED_ADDRESSES)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if extra > 0 {
+        text.push_str(&format!(", … and {extra} more"));
+    }
+    text
+}
+
+/// Explains the no-owner group in the process inspector.
+fn no_owner_group_text(as_root: bool) -> &'static str {
+    if as_root {
+        "none (kernel-held sockets such as TIME-WAIT, or processes that exited)"
+    } else {
+        "none (other users' processes, run with sudo to see them, or kernel-held sockets)"
+    }
+}
+
+/// Builds the inspector pane's lines for the selected process in the `P` view.
+fn group_inspector_lines<'a>(snap: &UiSnapshot<'a>) -> Vec<Line<'a>> {
+    let label = |text: &'a str| Span::styled(text, Style::default().fg(Color::Yellow));
+
+    let Some(group) = snap.selected_group else {
+        return vec![Line::from("No process selected.")];
+    };
+
+    let process = match group.pid {
+        Some(pid) => format!("{} (PID {pid})", group.name),
+        None => no_owner_group_text(snap.as_root).to_string(),
+    };
+    let mut first = vec![label("Process: "), Span::raw(process)];
+    if let Some(uid) = group.uid.filter(|_| group.pid.is_some()) {
+        first.push(label("    User: "));
+        first.push(Span::raw(format_user(snap.user_names, uid)));
+    }
+    let mut lines = vec![Line::from(first)];
+
+    if group.pid.is_some() {
+        lines.push(Line::from(vec![
+            label("Command: "),
+            Span::raw(group.cmdline.clone().unwrap_or_else(|| "-".to_string())),
+        ]));
+    }
+    lines.push(Line::from(vec![
+        label("Sockets: "),
+        Span::raw(format!(
+            "{}  |  TCP {}  UDP {}  |  LISTEN {}  ESTABLISHED {}",
+            group.sockets, group.tcp, group.udp, group.listen, group.established
+        )),
+    ]));
+    if !group.listening.is_empty() {
+        let addrs = group
+            .listening
+            .iter()
+            .map(|addr| format_socket_addr(*addr))
+            .collect();
+        lines.push(Line::from(vec![
+            label("Listening: "),
+            Span::raw(join_limited(addrs)),
+        ]));
+    }
+    if !group.remote_hosts.is_empty() {
+        let hosts = group
+            .remote_hosts
+            .iter()
+            .map(|(ip, n)| {
+                if *n > 1 {
+                    format!("{ip} ×{n}")
+                } else {
+                    ip.to_string()
+                }
+            })
+            .collect();
+        lines.push(Line::from(vec![
+            label("Talking to: "),
+            Span::raw(join_limited(hosts)),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        "Enter lists these sockets.",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines
+}
+
+/// Renders the `[i]` inspector pane from lines built by [`inspector_lines`] or
+/// [`group_inspector_lines`].
+fn render_inspector(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>, grouped: bool) {
+    let title = if grouped {
+        "Process Details [i]"
+    } else {
+        "Socket Details [i]"
+    };
+    let inspector =
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(inspector, area);
 }
 
@@ -322,16 +433,36 @@ fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(
-            "| shown: {} | filter: {} | proto: {} | sort: {} | search: {} | interval: {}ms | ",
-            snap.sockets.len(),
-            snap.filter_label,
-            snap.proto_label,
-            snap.sort_label,
-            search_display,
-            snap.interval_ms
-        )),
+        Span::raw(match snap.groups {
+            // The process view counts processes and the sockets they hold, sorted by count.
+            Some(groups) => format!(
+                "| processes: {} | sockets: {} | filter: {} | proto: {} | sort: SOCKETS | search: {} | interval: {}ms | ",
+                groups.len(),
+                snap.sockets.len(),
+                snap.filter_label,
+                snap.proto_label,
+                search_display,
+                snap.interval_ms
+            ),
+            None => format!(
+                "| shown: {} | filter: {} | proto: {} | sort: {} | search: {} | interval: {}ms | ",
+                snap.sockets.len(),
+                snap.filter_label,
+                snap.proto_label,
+                snap.sort_label,
+                search_display,
+                snap.interval_ms
+            ),
+        }),
     ];
+
+    // After `Enter` on a process, say which one the list is narrowed to and how to go back.
+    if let Some(owner) = snap.owner_filter {
+        spans.push(Span::styled(
+            format!("process: {owner} [Esc] | "),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
 
     if snap.paused {
         spans.push(Span::styled(
@@ -459,7 +590,148 @@ fn render_socket_table(
     frame.render_stateful_widget(table, area, table_state);
 }
 
-/// Key hints shown in normal mode. Each arrow is paired with its letter (`↑` with `k`, `↓` with
+/// A count column of the process table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupColumn {
+    Sockets,
+    Tcp,
+    Udp,
+    Listen,
+    Established,
+    Hosts,
+}
+
+impl GroupColumn {
+    /// Heading, which also sets the column's width.
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Sockets => "SOCKETS",
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Listen => "LISTEN",
+            Self::Established => "ESTAB",
+            Self::Hosts => "HOSTS",
+        }
+    }
+
+    /// The group's value for this column.
+    fn value(self, group: &ProcessGroup) -> usize {
+        match self {
+            Self::Sockets => group.sockets,
+            Self::Tcp => group.tcp,
+            Self::Udp => group.udp,
+            Self::Listen => group.listen,
+            Self::Established => group.established,
+            Self::Hosts => group.remote_hosts.len(),
+        }
+    }
+}
+
+/// Width of the process table's PID column: the largest Linux PID (4194304) has 7 digits.
+const GROUP_PID_WIDTH: u16 = 7;
+
+/// Picks the count columns that fit in a table `table_width` wide, so PIDs and process names are
+/// never cut off: TCP and UDP are dropped first, then HOSTS.
+fn group_columns(table_width: u16) -> Vec<GroupColumn> {
+    use GroupColumn::*;
+    // Borders (2) and the `▸ ` marker (2), plus the new-connection mark, PID, and PROCESS columns
+    // with one space after each of the first two.
+    let fixed = 2 + 2 + (NEW_MARK_WIDTH + 1) + (GROUP_PID_WIDTH + 1) + PROCESS_MIN_WIDTH;
+    let width = |cols: &[GroupColumn]| -> u16 {
+        cols.iter()
+            .map(|c| c.heading().len() as u16 + 1)
+            .sum::<u16>()
+            + fixed
+    };
+    [
+        vec![Sockets, Tcp, Udp, Listen, Established, Hosts],
+        vec![Sockets, Listen, Established, Hosts],
+        vec![Sockets, Listen, Established],
+    ]
+    .into_iter()
+    .find(|cols| width(cols) <= table_width)
+    .unwrap_or_else(|| vec![Sockets])
+}
+
+/// Draws the `P` view: one row per process with its socket counts.
+fn render_group_table(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &UiSnapshot<'_>,
+    groups: &[ProcessGroup],
+    table_state: &mut TableState,
+) {
+    let columns = group_columns(area.width);
+    let heading = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    // Counts are right-aligned so their digits line up.
+    let mut header_cells = vec![Cell::from(""), Cell::from("PID").style(heading)];
+    header_cells.extend(
+        columns
+            .iter()
+            .map(|c| Cell::from(Line::from(c.heading()).right_aligned()).style(heading)),
+    );
+    header_cells.push(Cell::from("PROCESS").style(heading));
+    let header = Row::new(header_cells).height(1);
+
+    let rows = groups.iter().map(|group| {
+        // Mark a process that opened a connection in the last few seconds.
+        let is_new = group
+            .socket_keys
+            .iter()
+            .any(|key| snap.new_sockets.contains(key));
+        let (mark, row_style) = if is_new {
+            (
+                Cell::from("●").style(Style::default().fg(Color::Green)),
+                Style::default().add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (Cell::from(""), Style::default())
+        };
+        let (pid, name) = match group.pid {
+            Some(pid) => (pid.to_string(), Cell::from(group.name.clone())),
+            None => (
+                "-".to_string(),
+                Cell::from("(no owner)").style(Style::default().fg(Color::DarkGray)),
+            ),
+        };
+
+        let mut cells = vec![mark, Cell::from(pid)];
+        cells.extend(
+            columns
+                .iter()
+                .map(|c| Cell::from(Line::from(c.value(group).to_string()).right_aligned())),
+        );
+        cells.push(name);
+        Row::new(cells).style(row_style)
+    });
+
+    let mut widths = vec![
+        Constraint::Length(NEW_MARK_WIDTH),
+        Constraint::Length(GROUP_PID_WIDTH),
+    ];
+    widths.extend(
+        columns
+            .iter()
+            .map(|c| Constraint::Length(c.heading().len() as u16)),
+    );
+    widths.push(Constraint::Min(PROCESS_MIN_WIDTH));
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(Block::default().borders(Borders::ALL).title("Processes"))
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+
+    frame.render_stateful_widget(table, area, table_state);
+}
+
+/// Key hints shown in the socket view. Each arrow is paired with its letter (`↑` with `k`, `↓` with
 /// `j`); `Ctrl+C` also quits but is left out to save space.
 const NORMAL_HINTS: &[&str] = &[
     "[↑k ↓j] move",
@@ -468,6 +740,21 @@ const NORMAL_HINTS: &[&str] = &[
     "[f] filter",
     "[p] proto",
     "[s] sort",
+    "[P] processes",
+    "[i] inspect",
+    "[space] pause",
+    "[q] quit",
+];
+
+/// Key hints shown in the `P` process view.
+const GROUP_HINTS: &[&str] = &[
+    "[↑k ↓j] move",
+    "[PgUp/PgDn g/G] page",
+    "[Enter] its sockets",
+    "[P] all sockets",
+    "[/] search",
+    "[f] filter",
+    "[p] proto",
     "[i] inspect",
     "[space] pause",
     "[q] quit",
@@ -607,6 +894,9 @@ mod tests {
             hidden_owner_hint: None,
             as_root: false,
             new_sockets: &HashSet::new(),
+            groups: None,
+            selected_group: None,
+            owner_filter: None,
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
@@ -615,7 +905,7 @@ mod tests {
 
         terminal
             .draw(|frame| {
-                render_inspector(frame, frame.area(), inspector_lines(&snap));
+                render_inspector(frame, frame.area(), inspector_lines(&snap), false);
             })
             .unwrap();
 
@@ -673,6 +963,9 @@ mod tests {
             hidden_owner_hint: None,
             as_root: false,
             new_sockets: &HashSet::new(),
+            groups: None,
+            selected_group: None,
+            owner_filter: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(200, 3)).unwrap();
@@ -762,6 +1055,9 @@ mod tests {
             hidden_owner_hint: None,
             as_root: false,
             new_sockets: &HashSet::new(),
+            groups: None,
+            selected_group: None,
+            owner_filter: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
@@ -843,6 +1139,9 @@ mod tests {
             hidden_owner_hint: None,
             as_root: false,
             new_sockets: &new,
+            groups: None,
+            selected_group: None,
+            owner_filter: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(100, 6)).unwrap();
@@ -880,5 +1179,105 @@ mod tests {
         assert_eq!(clicked_row(table, 0, 50, 39, 5), None);
         // Empty space below the last of only three rows.
         assert_eq!(clicked_row(table, 0, 3, 10, 8), None);
+    }
+
+    #[test]
+    fn renders_the_process_view_and_its_inspector() {
+        use crate::groups::group_by_process;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let make = |port: u16, remote: &str, state: TcpState, inode: u64| SocketEntry {
+            proto: "tcp",
+            local_addr: format!("10.0.0.2:{port}").parse().unwrap(),
+            remote_addr: remote.parse().unwrap(),
+            state,
+            uid: 1000,
+            inode,
+            tx_queue: 0,
+            rx_queue: 0,
+        };
+        let sockets = [
+            make(5000, "140.82.113.26:443", TcpState::Established, 1),
+            make(5001, "140.82.113.26:443", TcpState::Established, 2),
+            make(8080, "0.0.0.0:0", TcpState::Listen, 3),
+            make(5002, "1.1.1.1:443", TcpState::Established, 9),
+        ];
+        let mut proc_map: InodeMap = HashMap::new();
+        let firefox = ProcessInfo {
+            pid: 3795,
+            name: "firefox".to_string(),
+            cmdline: Some("/usr/lib/firefox/firefox".to_string()),
+        };
+        for inode in 1..=3 {
+            proc_map.insert(inode, vec![firefox.clone()]);
+        }
+        let groups = group_by_process(&sockets, &proc_map);
+        let user_names = HashMap::from([(1000, "alice".to_string())]);
+        let snap = UiSnapshot {
+            sockets: &sockets,
+            proc_map: &proc_map,
+            user_names: &user_names,
+            interval_ms: 1000,
+            paused: false,
+            filter_label: "ALL",
+            proto_label: "ALL",
+            sort_label: "DEFAULT",
+            search_query: "",
+            searching: false,
+            show_inspector: true,
+            selected_socket: None,
+            refresh_error: None,
+            addr_width: MIN_ADDR_WIDTH,
+            hidden_owner_hint: None,
+            as_root: false,
+            new_sockets: &HashSet::new(),
+            groups: Some(&groups),
+            selected_group: groups.first(),
+            owner_filter: None,
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        let mut state = TableState::default();
+        state.select(Some(0));
+        terminal
+            .draw(|frame| {
+                draw_ui(frame, &snap, &mut state);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+
+        assert!(text.contains("processes: 2 | sockets: 4"), "{text}");
+        assert!(text.contains("Processes"));
+        assert!(text.contains("(no owner)"));
+        assert!(text.contains("[Enter] its sockets"));
+        // Inspector: the process, its user and command, counts, listener and busiest host.
+        assert!(text.contains("Process Details"));
+        assert!(text.contains("firefox (PID 3795)"));
+        assert!(text.contains("alice (1000)"));
+        assert!(text.contains("/usr/lib/firefox/firefox"));
+        assert!(text.contains("TCP 3  UDP 0  |  LISTEN 1  ESTABLISHED 2"));
+        assert!(text.contains("10.0.0.2:8080"));
+        assert!(text.contains("140.82.113.26 ×2"));
+    }
+
+    #[test]
+    fn process_table_drops_minor_columns_when_narrow() {
+        use GroupColumn::*;
+        assert_eq!(
+            group_columns(120),
+            [Sockets, Tcp, Udp, Listen, Established, Hosts]
+        );
+        // The app's terminal panel is about 55 columns wide.
+        assert_eq!(group_columns(55), [Sockets, Listen, Established, Hosts]);
+        assert_eq!(group_columns(48), [Sockets, Listen, Established]);
+        assert_eq!(group_columns(20), [Sockets]);
     }
 }
