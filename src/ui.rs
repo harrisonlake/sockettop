@@ -472,7 +472,8 @@ fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
-        spans.push(Span::styled("LIVE", Style::default().fg(Color::Green)));
+        // Red, like an "on air" light; green stays for healthy connections in the table.
+        spans.push(Span::styled("LIVE", Style::default().fg(Color::Red)));
     }
 
     // Briefly explain the `-` rows after launch; the inspector explains them after that.
