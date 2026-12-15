@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState};
 
+use crate::diag::{Rate, Traffic};
 use crate::groups::ProcessGroup;
 use crate::net_sockets::{
     MIN_ADDR_WIDTH, SocketEntry, SocketKey, TcpState, UNIX_KIND_WIDTH, UnixInfo,
@@ -74,6 +75,10 @@ pub struct UiSnapshot<'a> {
     pub services: Option<&'a ServiceNames>,
     /// `true` while the `?` key list is open over the table.
     pub show_help: bool,
+    /// Shows the TRAFFIC column when it fits (`t` hides it).
+    pub show_traffic: bool,
+    /// Path of the socket at the other end of the selected Unix socket, when it has one.
+    pub peer_path: Option<&'a str>,
 }
 
 /// Returns cell styling for a socket state, distinguishing UDP `UNCONN` from TCP states.
@@ -196,6 +201,87 @@ pub fn draw_ui(
 const MAX_LISTED_OWNERS: usize = 4;
 
 /// Formats a byte count from the kernel socket queues.
+/// Width of the TRAFFIC column: `↓1.2M ↑ 40K`.
+const TRAFFIC_WIDTH: u16 = 11;
+
+/// A speed in 4 characters at most: `512B`, `9.5K`, `40K`, `1.2M`.
+fn compact_rate(bytes_per_sec: f64) -> String {
+    if bytes_per_sec < 999.5 {
+        return format!("{bytes_per_sec:.0}B");
+    }
+    let mut value = bytes_per_sec;
+    let mut unit = "B";
+    for next in ["K", "M", "G", "T"] {
+        if value < 999.5 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if value < 9.95 {
+        format!("{value:.1}{unit}")
+    } else {
+        format!("{value:.0}{unit}")
+    }
+}
+
+/// The TRAFFIC cell: download and upload speed, or nothing for an idle connection (and for one
+/// seen only once, whose speed is not known yet), so busy rows stand out.
+fn traffic_cell_text(rate: Option<Rate>) -> String {
+    match rate {
+        Some(rate) if rate.down >= 1.0 || rate.up >= 1.0 => format!(
+            "↓{:>4} ↑{:>4}",
+            compact_rate(rate.down),
+            compact_rate(rate.up)
+        ),
+        _ => String::new(),
+    }
+}
+
+/// A byte count for the inspector: `512 B`, `40.1 KiB`, `5.0 MiB`, `1.2 GiB`.
+fn format_total(bytes: f64) -> String {
+    let mut value = bytes;
+    let mut unit = "B";
+    for next in ["KiB", "MiB", "GiB", "TiB"] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if unit == "B" {
+        format!("{value:.0} B")
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
+/// A round-trip time: `12.5 ms`, or `0.04 ms` on loopback where it is tiny.
+fn format_rtt(rtt_us: u32) -> String {
+    let ms = f64::from(rtt_us) / 1000.0;
+    if ms < 1.0 {
+        format!("{ms:.2} ms")
+    } else {
+        format!("{ms:.1} ms")
+    }
+}
+
+/// The inspector's traffic line: speed, totals, round-trip time and retransmits.
+fn traffic_detail(traffic: &Traffic) -> String {
+    let speed = traffic.rate.map_or_else(
+        || "measuring…".to_string(),
+        |r| format!("↓ {}/s  ↑ {}/s", format_total(r.down), format_total(r.up)),
+    );
+    let stats = &traffic.stats;
+    format!(
+        "{speed}  |  total {} received, {} sent  |  RTT {}  |  retransmits {}",
+        format_total(stats.bytes_received as f64),
+        format_total(stats.bytes_sent as f64),
+        format_rtt(stats.rtt_us),
+        stats.retransmits
+    )
+}
+
 fn format_bytes(bytes: u32) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
@@ -278,6 +364,24 @@ fn unix_inspector_lines<'a>(
             Span::raw(unix_path_text(unix.path.as_deref())),
         ]),
     ]
+    .into_iter()
+    .chain(unix.peer.map(|peer| {
+        // Who is on the other end: its process (often hidden when it is another user's), and
+        // its path when the other end is the named, listening side.
+        let owner = match primary_owner(snap.proc_map, peer) {
+            Some(owner) => format!("{} (PID {})", owner.name, owner.pid),
+            None if snap.as_root => "no process".to_string(),
+            None => "hidden (another user's; run with sudo to see it)".to_string(),
+        };
+        let path = snap
+            .peer_path
+            .map_or(String::new(), |path| format!("  |  {path}"));
+        Line::from(vec![
+            label("Peer:    "),
+            Span::raw(format!("{owner}{path}  |  inode {peer}")),
+        ])
+    }))
+    .collect()
 }
 
 /// The inspector's first lines for a TCP or UDP socket.
@@ -331,6 +435,19 @@ fn inet_inspector_lines<'a>(snap: &UiSnapshot<'a>, sock: &SocketEntry) -> Vec<Li
             )),
         ]),
     ]
+    .into_iter()
+    // A listening socket never carries traffic itself: its connections do.
+    .chain(
+        sock.traffic
+            .filter(|_| sock.state != TcpState::Listen)
+            .map(|traffic| {
+                Line::from(vec![
+                    label("Traffic: "),
+                    Span::raw(traffic_detail(&traffic)),
+                ])
+            }),
+    )
+    .collect()
 }
 
 /// Appends the owning process, its command, and any other processes sharing the socket.
@@ -712,6 +829,8 @@ enum SocketColumn {
     Remote,
     /// Unix socket path.
     Path,
+    /// Live download and upload speed of a TCP connection.
+    Traffic,
     Pid,
     Process,
 }
@@ -740,6 +859,7 @@ impl SocketLayout {
             SocketColumn::State => STATE_WIDTH,
             SocketColumn::Local | SocketColumn::Remote => self.addr_width,
             SocketColumn::Path => 0,
+            SocketColumn::Traffic => TRAFFIC_WIDTH,
             SocketColumn::Pid => PID_WIDTH,
             SocketColumn::Process => self.process_width,
         }
@@ -786,7 +906,7 @@ impl SocketLayout {
 ///
 /// `wanted_addr` is the width that fits every address; the address columns get that much when
 /// there's room, and at least [`MIN_ADDR_WIDTH`] before another column is given up.
-fn socket_layout(table_width: u16, wanted_addr: usize, unix: bool) -> SocketLayout {
+fn socket_layout(table_width: u16, wanted_addr: usize, unix: bool, traffic: bool) -> SocketLayout {
     use SocketColumn::*;
     let layout = |columns: &[SocketColumn], short_state, process_width| SocketLayout {
         columns: columns.to_vec(),
@@ -828,6 +948,21 @@ fn socket_layout(table_width: u16, wanted_addr: usize, unix: bool) -> SocketLayo
             l
         })
     };
+    // TRAFFIC is shown only while the addresses still get their full width: it is the first
+    // column to go on a narrower terminal.
+    if traffic {
+        let full_addr = wanted.max(MIN_ADDR_WIDTH as u16);
+        if let Some(l) = with_addresses(
+            layout(
+                &[Mark, Proto, State, Local, Remote, Traffic, Pid, Process],
+                false,
+                PROCESS_MIN_WIDTH,
+            ),
+            full_addr,
+        ) {
+            return l;
+        }
+    }
     let options = [
         layout(
             &[Mark, Proto, State, Local, Remote, Pid, Process],
@@ -890,6 +1025,7 @@ fn socket_heading(column: SocketColumn) -> &'static str {
         SocketColumn::Local => "LOCAL",
         SocketColumn::Remote => "REMOTE",
         SocketColumn::Path => "PATH",
+        SocketColumn::Traffic => "TRAFFIC",
         SocketColumn::Pid => "PID",
         SocketColumn::Process => "PROCESS",
     }
@@ -902,7 +1038,12 @@ fn render_socket_table(
     snap: &UiSnapshot<'_>,
     table_state: &mut TableState,
 ) {
-    let layout = socket_layout(area.width, snap.addr_width, snap.unix_view);
+    let layout = socket_layout(
+        area.width,
+        snap.addr_width,
+        snap.unix_view,
+        snap.show_traffic,
+    );
     let header_cells = layout.columns.iter().map(|&column| {
         Cell::from(socket_heading(column)).style(
             Style::default()
@@ -942,6 +1083,9 @@ fn render_socket_table(
                 None => Cell::from("-").style(Style::default().fg(Color::DarkGray)),
             },
             // Sockets held by the kernel (such as TIME-WAIT) or restricted PIDs may have no match.
+            SocketColumn::Traffic => {
+                Cell::from(traffic_cell_text(sock.traffic.and_then(|t| t.rate)))
+            }
             SocketColumn::Pid => Cell::from(
                 primary_owner(snap.proc_map, sock.inode)
                     .map_or("-".to_string(), |p| p.pid.to_string()),
@@ -985,6 +1129,8 @@ enum GroupColumn {
     Hosts,
     /// Connected Unix sockets: `Established` under its Unix name.
     Connected,
+    /// Combined live speed of the process's TCP connections.
+    Traffic,
 }
 
 impl GroupColumn {
@@ -998,6 +1144,23 @@ impl GroupColumn {
             Self::Established => "ESTAB",
             Self::Hosts => "HOSTS",
             Self::Connected => "CONNECTED",
+            Self::Traffic => "TRAFFIC",
+        }
+    }
+
+    /// Width of the column.
+    fn width(self) -> u16 {
+        match self {
+            Self::Traffic => TRAFFIC_WIDTH,
+            _ => self.heading().len() as u16,
+        }
+    }
+
+    /// The group's cell text for this column.
+    fn text(self, group: &ProcessGroup) -> String {
+        match self {
+            Self::Traffic => traffic_cell_text(group.rate),
+            _ => self.value(group).to_string(),
         }
     }
 
@@ -1010,6 +1173,7 @@ impl GroupColumn {
             Self::Listen => group.listen,
             Self::Established | Self::Connected => group.established,
             Self::Hosts => group.remote_hosts.len(),
+            Self::Traffic => 0,
         }
     }
 }
@@ -1026,20 +1190,24 @@ const GROUP_NAME_WIDTH: u16 = 15;
 
 /// Picks the count columns that fit in a table `table_width` wide, so PIDs and process names are
 /// never cut off: TCP and UDP are dropped first, then HOSTS.
-fn group_columns(table_width: u16, unix_view: bool) -> Vec<GroupColumn> {
+fn group_columns(table_width: u16, unix_view: bool, traffic: bool) -> Vec<GroupColumn> {
     use GroupColumn::*;
     // Borders (2) and the `▸ ` marker (2), plus the new-connection mark, PID, and PROCESS columns
     // with the gap after each of the first two.
     let gap = GROUP_COLUMN_SPACING;
     let fixed = 2 + 2 + (NEW_MARK_WIDTH + gap) + (GROUP_PID_WIDTH + gap) + GROUP_NAME_WIDTH;
-    let width = |cols: &[GroupColumn]| -> u16 {
-        cols.iter()
-            .map(|c| c.heading().len() as u16 + gap)
-            .sum::<u16>()
-            + fixed
-    };
+    let width =
+        |cols: &[GroupColumn]| -> u16 { cols.iter().map(|c| c.width() + gap).sum::<u16>() + fixed };
     let options = if unix_view {
         vec![vec![Sockets, Listen, Connected], vec![Sockets, Listen]]
+    } else if traffic {
+        // TRAFFIC is dropped before any count.
+        vec![
+            vec![Sockets, Tcp, Udp, Listen, Established, Hosts, Traffic],
+            vec![Sockets, Tcp, Udp, Listen, Established, Hosts],
+            vec![Sockets, Listen, Established, Hosts],
+            vec![Sockets, Listen, Established],
+        ]
     } else {
         vec![
             vec![Sockets, Tcp, Udp, Listen, Established, Hosts],
@@ -1061,7 +1229,7 @@ fn render_group_table(
     groups: &[ProcessGroup],
     table_state: &mut TableState,
 ) {
-    let columns = group_columns(area.width, snap.unix_view);
+    let columns = group_columns(area.width, snap.unix_view, snap.show_traffic);
     let heading = Style::default()
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
@@ -1101,7 +1269,7 @@ fn render_group_table(
         cells.extend(
             columns
                 .iter()
-                .map(|c| Cell::from(Line::from(c.value(group).to_string()).right_aligned())),
+                .map(|c| Cell::from(Line::from(c.text(group)).right_aligned())),
         );
         cells.push(name);
         Row::new(cells).style(row_style)
@@ -1111,11 +1279,7 @@ fn render_group_table(
         Constraint::Length(NEW_MARK_WIDTH),
         Constraint::Length(GROUP_PID_WIDTH),
     ];
-    widths.extend(
-        columns
-            .iter()
-            .map(|c| Constraint::Length(c.heading().len() as u16)),
-    );
+    widths.extend(columns.iter().map(|c| Constraint::Length(c.width())));
     widths.push(Constraint::Min(GROUP_NAME_WIDTH));
 
     let table = Table::new(rows, widths)
@@ -1251,6 +1415,7 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("i", "details of the selected row"),
     ("n", "service names (:https) or port numbers (:443)"),
+    ("t", "show or hide live traffic"),
     ("", "Act"),
     ("y", "copy the address, Unix path, or (processes) PID"),
     ("Y", "copy the PID, or (processes) the command line"),
@@ -1366,6 +1531,7 @@ mod tests {
             tx_queue: 2048,
             rx_queue: 12,
             unix: None,
+            traffic: None,
         };
 
         // Two processes share the socket, as after a fork.
@@ -1413,6 +1579,8 @@ mod tests {
             unix_view: false,
             services: None,
             show_help: false,
+            show_traffic: true,
+            peer_path: None,
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
@@ -1487,6 +1655,8 @@ mod tests {
             unix_view: false,
             services: None,
             show_help: false,
+            show_traffic: true,
+            peer_path: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(200, 3)).unwrap();
@@ -1553,16 +1723,16 @@ mod tests {
     fn socket_table_gives_up_whole_columns_when_narrow() {
         use crate::net_sockets::MAX_ADDR_WIDTH;
         use SocketColumn::*;
-        let columns = |width, unix| socket_layout(width, MIN_ADDR_WIDTH, unix).columns;
+        let columns = |width, unix| socket_layout(width, MIN_ADDR_WIDTH, unix, false).columns;
 
         // Wide terminal: every column, and addresses as wide as they need.
-        assert_eq!(socket_layout(200, 30, false).addr_width, 30);
+        assert_eq!(socket_layout(200, 30, false, false).addr_width, 30);
         assert_eq!(
-            socket_layout(200, MAX_ADDR_WIDTH, false).addr_width,
+            socket_layout(200, MAX_ADDR_WIDTH, false, false).addr_width,
             MAX_ADDR_WIDTH as u16
         );
         // 120 columns leaves (120 - 52) / 2 = 34 per address column, still with every column.
-        let at_120 = socket_layout(120, MAX_ADDR_WIDTH, false);
+        let at_120 = socket_layout(120, MAX_ADDR_WIDTH, false, false);
         assert_eq!(at_120.addr_width, 34);
         assert_eq!(
             at_120.columns,
@@ -1583,19 +1753,19 @@ mod tests {
             [Mark, State, Local, Remote, Pid, Process]
         );
         assert_eq!(columns(87, false), [Mark, State, Local, Remote, Process]);
-        assert!(!socket_layout(78, MIN_ADDR_WIDTH, false).short_state);
-        assert!(socket_layout(77, MIN_ADDR_WIDTH, false).short_state);
+        assert!(!socket_layout(78, MIN_ADDR_WIDTH, false, false).short_state);
+        assert!(socket_layout(77, MIN_ADDR_WIDTH, false, false).short_state);
 
         // 65 columns: the addresses get 19 each, enough for `192.168.2.102:44276`.
-        let at_65 = socket_layout(65, MIN_ADDR_WIDTH, false);
+        let at_65 = socket_layout(65, MIN_ADDR_WIDTH, false, false);
         assert_eq!(at_65.addr_width, 19);
         assert_eq!(at_65.process_width, NARROW_PROCESS_MIN_WIDTH);
 
         // Unix view: PID goes first, then the long state names and the shared count.
         assert_eq!(columns(82, true), [Mark, Kind, State, Path, Pid, Process]);
         assert_eq!(columns(81, true), [Mark, Kind, State, Path, Process]);
-        assert!(!socket_layout(72, 0, true).short_state);
-        let narrow_unix = socket_layout(71, 0, true);
+        assert!(!socket_layout(72, 0, true, false).short_state);
+        let narrow_unix = socket_layout(71, 0, true, false);
         assert!(narrow_unix.short_state);
         assert_eq!(narrow_unix.process_width, NARROW_UNIX_PROCESS_WIDTH);
     }
@@ -1614,6 +1784,7 @@ mod tests {
             tx_queue: 0,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         };
         let proc_map = HashMap::from([(
             7,
@@ -1651,6 +1822,8 @@ mod tests {
             unix_view: false,
             services: None,
             show_help: false,
+            show_traffic: true,
+            peer_path: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(65, 6)).unwrap();
         terminal
@@ -1690,6 +1863,7 @@ mod tests {
             tx_queue: 0,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         };
         let proc_map = HashMap::new();
         let user_names = HashMap::new();
@@ -1719,6 +1893,8 @@ mod tests {
             unix_view: false,
             services: None,
             show_help: false,
+            show_traffic: true,
+            peer_path: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
@@ -1778,6 +1954,7 @@ mod tests {
             tx_queue: 0,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         };
         let sockets = [make(1000, 1), make(2000, 2)];
         let new = HashSet::from([socket_key(&sockets[1])]);
@@ -1809,6 +1986,8 @@ mod tests {
             unix_view: false,
             services: None,
             show_help: false,
+            show_traffic: true,
+            peer_path: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(100, 6)).unwrap();
@@ -1863,6 +2042,7 @@ mod tests {
             tx_queue: 0,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         };
         let sockets = [
             make(5000, "140.82.113.26:443", TcpState::Established, 1),
@@ -1907,6 +2087,8 @@ mod tests {
             unix_view: false,
             services: None,
             show_help: false,
+            show_traffic: true,
+            peer_path: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
@@ -1945,25 +2127,31 @@ mod tests {
     fn process_table_drops_minor_columns_when_narrow() {
         use GroupColumn::*;
         assert_eq!(
-            group_columns(120, false),
+            group_columns(120, false, false),
             [Sockets, Tcp, Udp, Listen, Established, Hosts]
         );
         // Each step drops columns exactly when the next width no longer fits.
         assert_eq!(
-            group_columns(72, false),
+            group_columns(72, false, false),
             [Sockets, Tcp, Udp, Listen, Established, Hosts]
         );
         assert_eq!(
-            group_columns(71, false),
+            group_columns(71, false, false),
             [Sockets, Listen, Established, Hosts]
         );
         assert_eq!(
-            group_columns(62, false),
+            group_columns(62, false, false),
             [Sockets, Listen, Established, Hosts]
         );
-        assert_eq!(group_columns(61, false), [Sockets, Listen, Established]);
-        assert_eq!(group_columns(55, false), [Sockets, Listen, Established]);
-        assert_eq!(group_columns(54, false), [Sockets]);
+        assert_eq!(
+            group_columns(61, false, false),
+            [Sockets, Listen, Established]
+        );
+        assert_eq!(
+            group_columns(55, false, false),
+            [Sockets, Listen, Established]
+        );
+        assert_eq!(group_columns(54, false, false), [Sockets]);
     }
 
     /// Header fields with the given drop ranks, for testing [`fit_header_fields`].
@@ -2015,6 +2203,7 @@ mod tests {
             tx_queue: 0,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         }];
         let proc_map: InodeMap = HashMap::new();
         let groups = group_by_process(&sockets, &proc_map);
@@ -2047,6 +2236,8 @@ mod tests {
                 unix_view: false,
                 services: None,
                 show_help: false,
+                show_traffic: true,
+                peer_path: None,
             };
             let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
             terminal
@@ -2075,6 +2266,7 @@ mod tests {
             tx_queue: 0,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         };
         let proc_map = HashMap::new();
         let user_names = HashMap::new();
@@ -2107,6 +2299,8 @@ mod tests {
                 unix_view: false,
                 services: None,
                 show_help: false,
+                show_traffic: true,
+                peer_path: None,
             };
             let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
             let mut table_state = TableState::default();
@@ -2196,6 +2390,8 @@ mod tests {
                 unix_view: true,
                 services: None,
                 show_help: false,
+                show_traffic: true,
+                peer_path: None,
             };
             let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
             let mut table_state = TableState::default();
@@ -2231,5 +2427,83 @@ mod tests {
         assert!(!processes.contains("TCP"));
         assert!(processes.contains("Sockets: 1  |  LISTEN 1  CONNECTED 0"));
         assert!(processes.contains("Listening: /run/user/1000/bus"));
+    }
+
+    #[test]
+    fn formats_speeds_compactly() {
+        assert_eq!(compact_rate(0.0), "0B");
+        assert_eq!(compact_rate(512.0), "512B");
+        assert_eq!(compact_rate(1_000.0), "1.0K");
+        assert_eq!(compact_rate(9_728.0), "9.5K");
+        assert_eq!(compact_rate(40_960.0), "40K");
+        assert_eq!(compact_rate(1_258_291.0), "1.2M");
+        assert_eq!(compact_rate(1_073_741_824.0), "1.0G");
+        assert_eq!(traffic_cell_text(None), "");
+        assert_eq!(traffic_cell_text(Some(Rate { down: 0.2, up: 0.0 })), "");
+        assert_eq!(
+            traffic_cell_text(Some(Rate {
+                down: 1_258_291.0,
+                up: 40_960.0
+            })),
+            "↓1.2M ↑ 40K"
+        );
+        for rate in [999.4, 1_023.9, 99_999.0, 1e12] {
+            let text = traffic_cell_text(Some(Rate {
+                down: rate,
+                up: rate,
+            }));
+            assert_eq!(
+                Span::raw(text.as_str()).width(),
+                TRAFFIC_WIDTH as usize,
+                "{text}"
+            );
+        }
+        assert_eq!(format_total(5_000_000.0), "4.8 MiB");
+        assert_eq!(format_total(512.0), "512 B");
+    }
+
+    #[test]
+    fn traffic_column_never_squeezes_addresses() {
+        use SocketColumn::*;
+        // Wide enough: TRAFFIC sits between the addresses and PID, addresses at full width.
+        let wide = socket_layout(124, MIN_ADDR_WIDTH, false, true);
+        assert_eq!(
+            wide.columns,
+            [Mark, Proto, State, Local, Remote, Traffic, Pid, Process]
+        );
+        assert_eq!(wide.addr_width, MIN_ADDR_WIDTH as u16);
+        // Long IPv6 addresses need the room: TRAFFIC goes first, the addresses keep it.
+        let ipv6 = socket_layout(124, 39, false, true);
+        assert!(!ipv6.columns.contains(&Traffic));
+        assert_eq!(
+            ipv6.addr_width,
+            socket_layout(124, 39, false, false).addr_width
+        );
+        // Narrow: the same layouts as without traffic.
+        assert_eq!(
+            socket_layout(90, MIN_ADDR_WIDTH, false, true).columns,
+            socket_layout(90, MIN_ADDR_WIDTH, false, false).columns
+        );
+        // Hidden with `t`, and never in the Unix view.
+        assert!(
+            !socket_layout(200, MIN_ADDR_WIDTH, false, false)
+                .columns
+                .contains(&Traffic)
+        );
+        assert!(
+            !socket_layout(200, MIN_ADDR_WIDTH, true, true)
+                .columns
+                .contains(&Traffic)
+        );
+        // Process view: TRAFFIC is dropped before any count.
+        assert_eq!(
+            group_columns(124, false, true).last(),
+            Some(&GroupColumn::Traffic)
+        );
+        assert_eq!(
+            group_columns(72, false, true),
+            group_columns(72, false, false)
+        );
+        assert!(!group_columns(200, true, true).contains(&GroupColumn::Traffic));
     }
 }

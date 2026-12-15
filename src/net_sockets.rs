@@ -9,6 +9,7 @@ use std::io::{self, BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 
+use crate::diag::Traffic;
 use crate::services::{ServiceNames, format_addr};
 
 /// Returns the IP address as shown in the table: IPv4-mapped IPv6 (`::ffff:a.b.c.d`) becomes
@@ -138,7 +139,7 @@ impl TcpState {
 }
 
 /// Parsed representation of a single socket row from `/proc/net/*`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SocketEntry {
     /// Protocol label displayed in tables (`"tcp"`, `"tcp6"`, `"udp"`, `"udp6"`, `"raw"`, `"raw6"`,
     /// or `"unix"`).
@@ -160,6 +161,9 @@ pub struct SocketEntry {
     pub rx_queue: u32,
     /// Type and path of a Unix domain socket; `None` for TCP and UDP sockets.
     pub unix: Option<UnixInfo>,
+    /// Byte counters and live rates of a TCP connection, from the kernel's socket
+    /// diagnostics; `None` for other sockets, and for TCP sockets the kernel has no counters for.
+    pub traffic: Option<Traffic>,
 }
 
 /// The type of a Unix domain socket, from the `Type` column of `/proc/net/unix`.
@@ -204,6 +208,8 @@ pub struct UnixInfo {
     /// Filesystem path it is bound to; abstract names start with `@`. `None` for unnamed
     /// sockets, such as the client end of most connections.
     pub path: Option<String>,
+    /// Inode of the socket at the other end of the connection, when connected.
+    pub peer: Option<u64>,
 }
 
 /// Width of the TYPE column in the Unix socket view: the longest type, `seqpacket`.
@@ -332,6 +338,7 @@ fn parse_socket_line(
         tx_queue,
         rx_queue,
         unix: None,
+        traffic: None,
     })
 }
 
@@ -468,7 +475,9 @@ pub fn parse_unix_line(line: &str) -> Result<SocketEntry, String> {
         unix: Some(UnixInfo {
             kind,
             path: path.map(str::to_string),
+            peer: None,
         }),
+        traffic: None,
     })
 }
 
@@ -638,6 +647,7 @@ mod tests {
             tx_queue: 0,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         }
     }
 

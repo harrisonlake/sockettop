@@ -5,6 +5,7 @@
 //! and pause controls.
 
 mod clipboard;
+mod diag;
 mod groups;
 mod json;
 mod net_sockets;
@@ -309,6 +310,8 @@ enum SortMode {
     Pid,
     /// Sorts Unix sockets by path (unnamed sockets sort last).
     Path,
+    /// Sorts busiest connections first: by current speed, then by bytes moved.
+    Traffic,
 }
 
 impl SortMode {
@@ -318,6 +321,7 @@ impl SortMode {
             (Self::None, false) => Self::LocalPort,
             (Self::LocalPort, false) => Self::RemotePort,
             (Self::RemotePort, false) => Self::Pid,
+            (Self::Pid, false) => Self::Traffic,
             (Self::None, true) => Self::Path,
             (Self::Path, true) => Self::Pid,
             _ => Self::None,
@@ -328,7 +332,9 @@ impl SortMode {
     /// for TCP and UDP).
     fn sanitize(self, unix: bool) -> Self {
         match (self, unix) {
-            (Self::LocalPort | Self::RemotePort, true) | (Self::Path, false) => Self::None,
+            (Self::LocalPort | Self::RemotePort | Self::Traffic, true) | (Self::Path, false) => {
+                Self::None
+            }
             _ => self,
         }
     }
@@ -341,6 +347,7 @@ impl SortMode {
             Self::RemotePort => "REMOTE-PORT",
             Self::Pid => "PID",
             Self::Path => "PATH",
+            Self::Traffic => "TRAFFIC",
         }
     }
 }
@@ -374,6 +381,22 @@ fn sort_sockets(sockets: &mut [SocketEntry], proc_map: &InodeMap, mode: SortMode
                     (a, b) => b.is_some().cmp(&a.is_some()),
                 }
                 .then_with(|| a.inode.cmp(&b.inode))
+            });
+        }
+        SortMode::Traffic => {
+            let busy = |s: &SocketEntry| {
+                s.traffic.map_or((0.0, 0), |t| {
+                    let rate = t.rate.map_or(0.0, |r| r.down + r.up);
+                    (rate, t.stats.bytes_received + t.stats.bytes_sent)
+                })
+            };
+            sockets.sort_by(|a, b| {
+                let (rate_a, total_a) = busy(a);
+                let (rate_b, total_b) = busy(b);
+                rate_b
+                    .total_cmp(&rate_a)
+                    .then(total_b.cmp(&total_a))
+                    .then_with(|| a.inode.cmp(&b.inode))
             });
         }
         SortMode::Pid => {
@@ -681,7 +704,7 @@ fn format_unix_table(sockets: &[SocketEntry], proc_map: &InodeMap) -> String {
 
 /// Prints a single plain-text snapshot to stdout.
 fn print_once(view: &ViewOptions) -> io::Result<()> {
-    let (all_sockets, proc_map) = load_snapshot()?;
+    let (all_sockets, proc_map) = load_snapshot(&mut diag::TrafficMeter::default())?;
     let sockets = filtered_snapshot(&all_sockets, &proc_map, view);
     let rendered = if view.grouped {
         format_group_table(&group_by_process(&sockets, &proc_map))
@@ -700,7 +723,7 @@ fn print_once(view: &ViewOptions) -> io::Result<()> {
 
 /// Prints a single JSON snapshot to stdout for scripts (see [`json::format_sockets_json`]).
 fn print_json(view: &ViewOptions) -> io::Result<()> {
-    let (all_sockets, proc_map) = load_snapshot()?;
+    let (all_sockets, proc_map) = load_snapshot(&mut diag::TrafficMeter::default())?;
     let sockets = filtered_snapshot(&all_sockets, &proc_map, view);
     let user_names = users::load_user_names(Path::new("/etc/passwd"));
     let names = (!view.numeric).then(services::system);
@@ -875,6 +898,8 @@ struct ViewOptions {
     owner_filter: Option<GroupKey>,
     /// Shows port numbers instead of service names (`n`, `--numeric`).
     numeric: bool,
+    /// Hides the TRAFFIC column (`t`).
+    hide_traffic: bool,
 }
 
 impl Default for ViewOptions {
@@ -888,6 +913,7 @@ impl Default for ViewOptions {
             grouped: false,
             owner_filter: None,
             numeric: false,
+            hide_traffic: false,
         }
     }
 }
@@ -991,11 +1017,26 @@ fn owner_filter_label(group: &ProcessGroup) -> String {
 }
 
 /// Reads all socket tables and the inode-to-process map in one go.
-fn load_snapshot() -> io::Result<(Vec<SocketEntry>, InodeMap)> {
+fn load_snapshot(meter: &mut diag::TrafficMeter) -> io::Result<(Vec<SocketEntry>, InodeMap)> {
     let mut sockets = load_all_sockets()?;
     let proc_map = build_inode_map()?;
     fill_unix_uids(&mut sockets, &proc_map);
+    fill_diagnostics(&mut sockets, meter, Instant::now());
     Ok((sockets, proc_map))
+}
+
+/// Adds what `/proc/net` lacks, from the kernel's socket diagnostics: TCP traffic (speeds from
+/// `meter`'s previous snapshot) and the peer of each connected Unix socket.
+fn fill_diagnostics(sockets: &mut [SocketEntry], meter: &mut diag::TrafficMeter, now: Instant) {
+    let traffic = meter.update(diag::tcp_stats(), now);
+    let peers = diag::unix_peers();
+    for sock in sockets.iter_mut() {
+        if let Some(unix) = &mut sock.unix {
+            unix.peer = peers.get(&sock.inode).copied();
+        } else if sock.proto.starts_with("tcp") {
+            sock.traffic = traffic.get(&sock.inode).copied();
+        }
+    }
 }
 
 /// Gives each Unix socket its owning process's user: `/proc/net/unix` has no UID column.
@@ -1075,7 +1116,9 @@ fn event_loop(
     mut view: ViewOptions,
 ) -> io::Result<()> {
     // The first load stays fatal: with no snapshot at all there is nothing useful to show.
-    let (mut all_sockets, mut proc_map) = load_snapshot()?;
+    // Turns each refresh's TCP byte counters into speeds.
+    let mut meter = diag::TrafficMeter::default();
+    let (mut all_sockets, mut proc_map) = load_snapshot(&mut meter)?;
     let mut searching = false;
     let mut paused = false;
     let mut last_tick = Instant::now();
@@ -1168,6 +1211,11 @@ fn event_loop(
                 unix_view: view.proto_filter == ProtoFilter::Unix,
                 services: names(&view),
                 show_help,
+                show_traffic: !view.hide_traffic,
+                peer_path: selected_socket
+                    .and_then(|sock| sock.unix.as_ref()?.peer)
+                    .and_then(|peer| all_sockets.iter().find(|s| s.inode == peer))
+                    .and_then(|peer| peer.unix.as_ref()?.path.as_deref()),
             };
             table_layout = draw_ui(frame, &snap, &mut table_state);
         })?;
@@ -1373,6 +1421,8 @@ fn event_loop(
                             addr_width.max(address_column_width_named(&all_sockets, names(&view)));
                     }
                     KeyCode::Char('?') => show_help = true,
+                    // `t` shows or hides live traffic, for a calmer table.
+                    KeyCode::Char('t') => view.hide_traffic = !view.hide_traffic,
                     // `y` copies the address (or PID in the process view), `Y` the PID (or
                     // command line), through the terminal's clipboard support (OSC 52).
                     KeyCode::Char(c @ ('y' | 'Y')) => {
@@ -1422,7 +1472,7 @@ fn event_loop(
             // Reset `last_tick` every interval even while paused so unpausing starts a fresh period.
             last_tick = Instant::now();
             if !paused {
-                match load_snapshot() {
+                match load_snapshot(&mut meter) {
                     Ok((sockets, map)) => {
                         all_sockets = sockets;
                         proc_map = map;
@@ -1501,6 +1551,7 @@ mod tests {
             tx_queue: 0,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         }
     }
 
@@ -2115,6 +2166,7 @@ mod tests {
                 tx_queue: 0,
                 rx_queue: 0,
                 unix: None,
+                traffic: None,
             },
             SocketEntry {
                 proto: "tcp",
@@ -2126,6 +2178,7 @@ mod tests {
                 tx_queue: 0,
                 rx_queue: 0,
                 unix: None,
+                traffic: None,
             },
         ];
 

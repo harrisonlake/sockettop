@@ -1,4 +1,4 @@
-.TH SOCKTOP 1 "2026-12-15" "socktop 0.6.0" "User Commands"
+.TH SOCKTOP 1 "2026-12-15" "socktop 0.7.0" "User Commands"
 .SH NAME
 socktop \- live view of the TCP, UDP, raw and Unix sockets on Linux and the processes that own them
 .SH SYNOPSIS
@@ -146,7 +146,8 @@ Cycle the state filter.
 Cycle the protocol filter: all (TCP, UDP and raw), TCP, UDP, raw, Unix.
 .TP
 .B s
-Cycle the sort order of the socket view: default, local port, remote port, PID.
+Cycle the sort order of the socket view: default, local port, remote port, PID, traffic
+(busiest first).
 For Unix sockets: default, path, PID.
 .TP
 .B P
@@ -169,6 +170,11 @@ Copy the selected socket's owner PID, or in the process view the full command li
 .TP
 .B n
 Switch between service names and port numbers.
+.TP
+.B t
+Show or hide live traffic: each TCP connection's download and upload speed, and each
+process's total in the process view. The inspector shows totals, round-trip time and
+retransmits; for a connected Unix socket, the process at the other end.
 .TP
 .B ?
 Show every key; any key closes it.

@@ -86,6 +86,13 @@ fn push_socket(
         push_string(out, unix.kind.as_str());
         out.push_str(", \"path\": ");
         push_optional_string(out, unix.path.as_deref());
+        // Inode of the socket at the other end, matching that entry's `inode`.
+        match unix.peer {
+            Some(peer) => {
+                let _ = write!(out, ", \"peer\": {peer}");
+            }
+            None => out.push_str(", \"peer\": null"),
+        }
     }
     out.push_str(", \"state\": ");
     push_string(out, display_state_for_proto(sock.proto, sock.state));
@@ -120,6 +127,21 @@ fn push_socket(
             ", \"tx_queue\": {}, \"rx_queue\": {}",
             sock.tx_queue, sock.rx_queue
         );
+    }
+    // TCP counters from the kernel; a single snapshot has no speeds.
+    match sock.traffic {
+        Some(traffic) => {
+            let stats = traffic.stats;
+            let _ = write!(
+                out,
+                ", \"traffic\": {{\"bytes_sent\": {}, \"bytes_received\": {}, \"rtt_ms\": {:.3}, \"retransmits\": {}}}",
+                stats.bytes_sent,
+                stats.bytes_received,
+                f64::from(stats.rtt_us) / 1000.0,
+                stats.retransmits
+            );
+        }
+        None => out.push_str(", \"traffic\": null"),
     }
     out.push_str(", \"owners\": [");
     // Lowest PID first, matching the table; empty when the owner is hidden or kernel-held.
@@ -180,6 +202,7 @@ mod tests {
             tx_queue: 16,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         }
     }
 
@@ -229,7 +252,7 @@ mod tests {
                 "  {\"proto\": \"tcp6\", \"state\": \"ESTABLISHED\", ",
                 "\"local\": {\"address\": \"192.168.1.42\", \"port\": 8443, \"service\": null}, ",
                 "\"remote\": {\"address\": \"2001:db8::10\", \"port\": 51514, \"service\": null}, ",
-                "\"uid\": 1000, \"user\": \"alice\", \"inode\": 42, \"tx_queue\": 16, \"rx_queue\": 0, ",
+                "\"uid\": 1000, \"user\": \"alice\", \"inode\": 42, \"tx_queue\": 16, \"rx_queue\": 0, \"traffic\": null, ",
                 "\"owners\": [{\"pid\": 100, \"name\": \"nginx\", \"cmdline\": \"nginx: master process\"}, ",
                 "{\"pid\": 101, \"name\": \"nginx\", \"cmdline\": null}]}\n",
                 "]}\n",
@@ -277,7 +300,7 @@ mod tests {
         let json = format_sockets_json(&entries, &HashMap::new(), &HashMap::new(), None);
         assert!(
             json.contains(
-                r#"{"proto": "unix", "type": "stream", "path": "/run/user/1000/bus", "state": "LISTEN", "local": null, "remote": null, "uid": null, "user": null, "inode": 20112, "tx_queue": null, "rx_queue": null, "owners": []}"#
+                r#"{"proto": "unix", "type": "stream", "path": "/run/user/1000/bus", "peer": null, "state": "LISTEN", "local": null, "remote": null, "uid": null, "user": null, "inode": 20112, "tx_queue": null, "rx_queue": null, "traffic": null, "owners": []}"#
             ),
             "{json}"
         );
@@ -303,6 +326,31 @@ mod tests {
             json.contains(
                 r#""remote": {"address": "140.82.112.25", "port": 443, "service": "https"}"#
             ),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn tcp_traffic_and_unix_peers_are_included() {
+        use crate::diag::{TcpStats, Traffic};
+        let mut tcp = socket(
+            "tcp",
+            "192.168.2.102:44276",
+            "140.82.112.25:443",
+            TcpState::Established,
+        );
+        tcp.traffic = Some(Traffic {
+            stats: TcpStats {
+                bytes_sent: 1_000,
+                bytes_received: 5_000_000,
+                rtt_us: 12_500,
+                retransmits: 3,
+            },
+            rate: None,
+        });
+        let json = format_sockets_json(&[tcp], &HashMap::new(), &HashMap::new(), None);
+        assert!(
+            json.contains(r#""traffic": {"bytes_sent": 1000, "bytes_received": 5000000, "rtt_ms": 12.500, "retransmits": 3}"#),
             "{json}"
         );
     }

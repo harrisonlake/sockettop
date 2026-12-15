@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
+use crate::diag::Rate;
 use crate::net_sockets::{SocketEntry, SocketKey, TcpState, display_ip, socket_key};
 use crate::proc_map::{InodeMap, primary_owner};
 
@@ -14,7 +15,7 @@ use crate::proc_map::{InodeMap, primary_owner};
 pub type GroupKey = Option<u32>;
 
 /// One process and a summary of its sockets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessGroup {
     /// Owning PID; `None` for the group of sockets whose owner is hidden or that are kernel-held.
     pub pid: GroupKey,
@@ -46,6 +47,8 @@ pub struct ProcessGroup {
     pub remote_hosts: Vec<(IpAddr, usize)>,
     /// Every socket in the group, to mark the group when one of them is new.
     pub socket_keys: Vec<SocketKey>,
+    /// Combined speed of the group's TCP connections; `None` until a speed is known.
+    pub rate: Option<Rate>,
 }
 
 impl ProcessGroup {
@@ -67,6 +70,7 @@ impl ProcessGroup {
             listening_paths: Vec::new(),
             remote_hosts: Vec::new(),
             socket_keys: Vec::new(),
+            rate: None,
         }
     }
 
@@ -106,6 +110,11 @@ pub fn group_by_process(sockets: &[SocketEntry], proc_map: &InodeMap) -> Vec<Pro
         }
         group.sockets += 1;
         group.socket_keys.push(socket_key(sock));
+        if let Some(rate) = sock.traffic.and_then(|t| t.rate) {
+            let total = group.rate.get_or_insert_default();
+            total.down += rate.down;
+            total.up += rate.up;
+        }
         if let Some(unix) = &sock.unix {
             group.unix += 1;
             if sock.state == TcpState::Listen {
@@ -220,6 +229,7 @@ mod tests {
             tx_queue: 0,
             rx_queue: 0,
             unix: None,
+            traffic: None,
         }
     }
 
