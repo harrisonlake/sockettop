@@ -20,11 +20,14 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **Shared Sockets:** When several processes hold the same socket (for example a forking server such as `nginx` or `sshd`), the table shows the lowest PID with a `(+N)` count, the inspector lists the others, and search matches any of them.
 * **Pause & Snapshot Modes:** Pause live polling (`Space`) to inspect a static view, set custom refresh intervals (`--interval-ms <ms>`), or print a single plain-text table and exit (`--once`).
 * **JSON Output for Scripts:** `--json` prints one snapshot as JSON and exits: every socket with its protocol, state, endpoints, user, inode, queue sizes, and all owning processes with their command lines, ready to pipe into `jq`.
+* **Copy to Clipboard (`y` / `Y`):** `y` copies the selected socket's remote address (its local address for listening or unconnected sockets), `Y` its owner's PID. In the process view, `y` copies the PID and `Y` the full command line. It uses the terminal's own clipboard support (OSC 52), so it works over SSH with no extra tools; in tmux, enable it with `set -g set-clipboard on`.
+* **`NO_COLOR`:** Set the `NO_COLOR` environment variable to draw the interactive view without colour, following [no-color.org](https://no-color.org). The selected row is shown reversed instead.
+* **Man Page & Shell Completions:** `socktop(1)` and completions for bash, zsh, and fish come in every release archive.
 * **Testability:** Pure UI snapshot rendering (`UiSnapshot`) and `ratatui::backend::TestBackend` tests verify layouts and inspector output without requiring a live terminal.
 
 ## Architecture
 
-`socktop` is organized into seven focused modules:
+`socktop` is organized into eight focused modules:
 
 * **`src/main.rs`:** Parses CLI flags (`--once`, `--json`, the filter flags, `--interval-ms`, `--version`, `--help`), tracks newly opened connections, handles keyboard and mouse input, manages filter/sort/search/selection state, runs the `crossterm` event loop with safe terminal restoration, and implements `--once` stdout formatting.
 * **`src/net_sockets.rs`:** Parses `/proc/net/{tcp,tcp6,udp,udp6}`, decodes IPv4 and IPv6 hex endpoints and `TcpState` codes, normalizes IPv4-mapped IPv6 display addresses, and skips malformed or transient lines.
@@ -32,6 +35,7 @@ A terminal-based network socket monitor for Linux built in Rust with `ratatui` a
 * **`src/users.rs`:** Detects whether `socktop` runs as root, and parses `/etc/passwd` into a `UID`-to-user-name map for the inspector, falling back to the bare `UID` for accounts from other sources such as LDAP.
 * **`src/groups.rs`:** Groups sockets by owning process for the `P` view and `--once --group`: per-process counts, listening addresses, and remote hosts.
 * **`src/json.rs`:** Formats a snapshot as JSON for `--json`, written by hand (with full string escaping) to keep `socktop` at two dependencies.
+* **`src/clipboard.rs`:** Builds the OSC 52 escape sequence (with its own small base64 encoder) that asks the terminal to put copied text on the clipboard.
 * **`src/ui.rs`:** Renders the status header, scrollable socket table, optional `[i]` socket inspector pane, and context-sensitive footer using `ratatui`.
 
 ## Installation & Usage
@@ -47,6 +51,16 @@ tar -xzf socktop-<version>-x86_64-linux.tar.gz
 ```
 
 Each archive has a `.sha256` file to check it with `sha256sum -c`. Or build from source with `cargo install --git https://github.com/harrisonlake/socktop`.
+
+Each archive also has the man page and shell completions, from [`docs/socktop.1`](docs/socktop.1) and [`completions/`](completions):
+
+```bash
+sudo install -Dm755 socktop /usr/local/bin/socktop
+sudo install -Dm644 socktop.1 /usr/local/share/man/man1/socktop.1
+sudo install -Dm644 completions/socktop.bash /usr/share/bash-completion/completions/socktop
+sudo install -Dm644 completions/_socktop /usr/share/zsh/site-functions/_socktop
+sudo install -Dm644 completions/socktop.fish /usr/share/fish/vendor_completions.d/socktop.fish
+```
 
 ### Build and Run
 
@@ -135,6 +149,8 @@ git push origin master v0.2.1
 | `Enter` | Processes | List the selected process's sockets |
 | `Esc` | Normal | Go back to all sockets after `Enter` on a process |
 | `i` | Normal | Toggle the socket or process details inspector pane |
+| `y` | Normal | Copy the remote address (local for listening or unconnected sockets); in the process view, the PID |
+| `Y` | Normal | Copy the owner's PID; in the process view, the full command line |
 | `Space` | Normal | Pause or resume `/proc` polling |
 | `Esc` | Normal | Clear active search query (when non-empty) |
 | `q` or `Ctrl+C` | Normal | Quit `socktop` and restore terminal state |

@@ -1,0 +1,14 @@
+# fish completion for socktop
+# Install: copy to /usr/share/fish/vendor_completions.d/socktop.fish
+# (or ~/.config/fish/completions/socktop.fish).
+
+complete -c socktop -f
+complete -c socktop -l once -d 'Print one plain-text snapshot and exit'
+complete -c socktop -l json -d 'Print one snapshot as JSON and exit'
+complete -c socktop -l group -d 'One row per process with its socket counts'
+complete -c socktop -l proto -x -a 'all tcp udp' -d 'Show only these sockets'
+complete -c socktop -l state -x -a 'all established listen close-wait time-wait unconn' -d 'Show only sockets in this state'
+complete -c socktop -l search -x -d 'Show only sockets matching text'
+complete -c socktop -l interval-ms -x -d 'Refresh interval in milliseconds'
+complete -c socktop -s V -l version -d 'Show the version'
+complete -c socktop -s h -l help -d 'Show the help'

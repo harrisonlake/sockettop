@@ -1,0 +1,14 @@
+#compdef socktop
+# zsh completion for socktop
+# Install: copy to a directory in $fpath, such as /usr/share/zsh/site-functions/_socktop.
+
+_arguments \
+  '--once[print one plain-text snapshot and exit]' \
+  '(--group)--json[print one snapshot as JSON and exit]' \
+  '(--json)--group[one row per process with its socket counts]' \
+  '--proto[show only these sockets]:protocol:(all tcp udp)' \
+  '--state[show only sockets in this state]:state:(all established listen close-wait time-wait unconn)' \
+  '--search[show only sockets matching text]:text: ' \
+  '--interval-ms[refresh interval of the interactive view]:milliseconds: ' \
+  '(- *)'{-V,--version}'[show the version]' \
+  '(- *)'{-h,--help}'[show the help]'

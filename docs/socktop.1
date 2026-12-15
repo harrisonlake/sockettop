@@ -1,0 +1,206 @@
+.TH SOCKTOP 1 "2026-12-15" "socktop 0.4.0" "User Commands"
+.SH NAME
+socktop \- live view of the TCP and UDP sockets on Linux and the processes that own them
+.SH SYNOPSIS
+.B socktop
+.RB [ \-\-once " | " \-\-json ]
+.RB [ \-\-group ]
+.RB [ \-\-proto
+.IR protocol ]
+.RB [ \-\-state
+.IR state ]
+.RB [ \-\-search
+.IR text ]
+.RB [ \-\-interval\-ms
+.IR ms ]
+.br
+.B socktop
+.BR \-V " | " \-\-version
+.br
+.B socktop
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B socktop
+lists every TCP and UDP socket on the machine, IPv4 and IPv6, with its state, local and remote
+address, and the process that owns it, refreshed live in the terminal.
+It can filter, search, sort, group sockets by process, and print a single snapshot as text or JSON
+for scripts.
+.PP
+It reads everything from
+.I /proc
+and needs no special permissions, but Linux only shows the owner of another user's socket to root.
+Those rows show
+.B \-
+as their owner; run
+.B socktop
+with
+.B sudo
+to see them.
+.SH OPTIONS
+.TP
+.B \-\-once
+Print one plain-text snapshot to standard output and exit.
+.TP
+.B \-\-json
+Print one snapshot as JSON to standard output and exit.
+Takes precedence over
+.BR \-\-once ,
+and cannot be combined with
+.BR \-\-group .
+.TP
+.B \-\-group
+Show one row per process with its socket counts.
+With
+.BR \-\-once ,
+prints that table; otherwise the interactive view starts in it.
+.TP
+.BI \-\-proto " protocol"
+Show only
+.BR all ,
+.BR tcp ,
+or
+.B udp
+sockets.
+.TP
+.BI \-\-state " state"
+Show only sockets in one state:
+.BR all ,
+.BR established ,
+.BR listen ,
+.BR close\-wait ,
+.BR time\-wait ,
+or
+.B unconn
+(unconnected UDP).
+.TP
+.BI \-\-search " text"
+Show only sockets whose process, PID, address, port, protocol, or state contains
+.IR text ,
+ignoring case.
+.TP
+.BI \-\-interval\-ms " ms"
+Refresh interval of the interactive view, in milliseconds (default 1000).
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.TP
+.BR \-h ", " \-\-help
+Show a short usage summary and exit.
+.PP
+Values of
+.BR \-\-proto " and " \-\-state
+ignore case. In the interactive view, the filters set where it starts; change them with the keys
+below.
+.SH KEYS
+.TP
+.BR k " or " Up ", " j " or " Down
+Move the selection up or down.
+.TP
+.BR PgUp ", " PgDn
+Move the selection by one screen of rows.
+.TP
+.BR g " or " Home ", " G " or " End
+Jump to the first or last row.
+.TP
+.B /
+Search as you type;
+.B Enter
+keeps the search,
+.B Esc
+clears it.
+.TP
+.B f
+Cycle the state filter.
+.TP
+.B p
+Cycle the protocol filter: all, TCP, UDP.
+.TP
+.B s
+Cycle the sort order of the socket view: default, local port, remote port, PID.
+.TP
+.B P
+Switch between one row per socket and one row per process.
+.TP
+.B Enter
+In the process view, list the selected process's sockets;
+.B Esc
+goes back.
+.TP
+.B i
+Show or hide details of the selected socket or process.
+.TP
+.B y
+Copy the selected socket's remote address (its local address if it has no remote end), or in the
+process view the PID.
+.TP
+.B Y
+Copy the selected socket's owner PID, or in the process view the full command line.
+.TP
+.B Space
+Pause or resume refreshing.
+.TP
+.BR q " or " Ctrl+C
+Quit.
+.PP
+The scroll wheel moves the selection and a left click selects a row.
+Hold
+.B Shift
+to select text with the mouse instead.
+.PP
+Copying uses the terminal's clipboard support (the OSC 52 escape sequence), so it also works over
+SSH. Most terminals support it; in tmux, enable it with
+.BR "set \-g set\-clipboard on" .
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+When set to a non-empty value, the interactive view uses no colour.
+The selected row is shown reversed instead.
+.SH FILES
+.TP
+.IR /proc/net/tcp ", " /proc/net/tcp6 ", " /proc/net/udp ", " /proc/net/udp6
+The kernel's socket tables.
+.TP
+.I /proc/<pid>/fd
+Which process holds which socket.
+.TP
+.I /etc/passwd
+User names for the UIDs that own sockets.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+An error, such as failing to read
+.IR /proc .
+.TP
+.B 2
+Invalid command-line arguments.
+.SH EXAMPLES
+Listening TCP sockets, once:
+.PP
+.RS
+.B socktop \-\-once \-\-proto tcp \-\-state listen
+.RE
+.PP
+Each listening port and the program behind it, with
+.BR jq (1):
+.PP
+.RS
+.nf
+.B socktop \-\-json | jq \-r '.sockets[] | select(.state == \(dqLISTEN\(dq) | \(dq\e(.local.port)\et\e(.owners[0].name // \(dq\-\(dq)\(dq'
+.fi
+.RE
+.PP
+Start in the process view, narrowed to Firefox:
+.PP
+.RS
+.B socktop \-\-group \-\-search firefox
+.RE
+.SH SEE ALSO
+.BR ss (8),
+.BR netstat (8),
+.BR lsof (8),
+.BR proc (5)
+.PP
+https://github.com/harrisonlake/socktop

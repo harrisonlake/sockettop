@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -62,6 +63,10 @@ pub struct UiSnapshot<'a> {
     pub selected_group: Option<&'a ProcessGroup>,
     /// Header label for the process the socket list is narrowed to (after `Enter` on a group).
     pub owner_filter: Option<&'a str>,
+    /// `true` when `NO_COLOR` is set: everything is drawn without colour.
+    pub no_color: bool,
+    /// Short-lived message after an action, such as what `y` copied; shown after LIVE.
+    pub notice: Option<&'a str>,
 }
 
 /// Returns cell styling for a socket state, distinguishing UDP `UNCONN` from TCP states.
@@ -166,6 +171,10 @@ pub fn draw_ui(
     }
 
     render_footer(frame, outer[2], footer_lines);
+
+    if snap.no_color {
+        strip_colors(frame.buffer_mut());
+    }
 
     TableLayout {
         // Two border rows and the column header row are not socket rows.
@@ -516,9 +525,14 @@ fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
         .map(|owner| format!("process: {owner} [Esc] | "));
     let status = if snap.paused { "PAUSED" } else { "LIVE" };
 
-    // Fit the fields so LIVE or PAUSED and anything after it stay on screen; the borders take 2.
-    let fixed =
-        title.width() + 2 + owner.as_deref().map_or(0, |o| Span::raw(o).width()) + status.len();
+    // Fit the fields so LIVE or PAUSED and any notice stay on screen; the borders take 2.
+    // A notice is short-lived but answers a key press, so other fields make room for it.
+    let notice_width = snap.notice.map_or(0, |n| Span::raw(n).width() + 3);
+    let fixed = title.width()
+        + 2
+        + owner.as_deref().map_or(0, |o| Span::raw(o).width())
+        + status.len()
+        + notice_width;
     let shown = fit_header_fields(
         header_fields(snap),
         fixed,
@@ -545,6 +559,14 @@ fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
         spans.push(Span::styled("LIVE", Style::default().fg(Color::Red)));
     }
 
+    // Confirms an action such as `y` copying an address, for a couple of seconds.
+    if let Some(notice) = snap.notice {
+        spans.push(Span::styled(
+            format!(" | {notice}"),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+
     // Briefly explain the `-` rows after launch; the inspector explains them after that.
     if let Some(count) = snap.hidden_owner_hint {
         spans.push(Span::styled(
@@ -564,6 +586,18 @@ fn render_header(frame: &mut Frame, area: Rect, snap: &UiSnapshot<'_>) {
     let line = Line::from(spans);
     let header = Paragraph::new(line).block(Block::default().borders(Borders::ALL).title("Status"));
     frame.render_widget(header, area);
+}
+
+/// Removes every colour for `NO_COLOR`, keeping bold and the other text styles. Cells drawn on a
+/// background colour (the selected row) are reversed instead, so the selection stays visible.
+fn strip_colors(buf: &mut Buffer) {
+    for cell in buf.content.iter_mut() {
+        if cell.bg != Color::Reset {
+            cell.modifier.insert(Modifier::REVERSED);
+        }
+        cell.fg = Color::Reset;
+        cell.bg = Color::Reset;
+    }
 }
 
 /// Fixed widths of the table's other columns. The first holds the `●` marking new connections.
@@ -703,6 +737,10 @@ const GROUP_PID_WIDTH: u16 = 7;
 /// Spaces between the process table's columns, so a count never runs into the name after it.
 const GROUP_COLUMN_SPACING: u16 = 2;
 
+/// Width kept for the process table's PROCESS column: Linux cuts process names to 15 bytes, so a
+/// name is never cut off; count columns are dropped first.
+const GROUP_NAME_WIDTH: u16 = 15;
+
 /// Picks the count columns that fit in a table `table_width` wide, so PIDs and process names are
 /// never cut off: TCP and UDP are dropped first, then HOSTS.
 fn group_columns(table_width: u16) -> Vec<GroupColumn> {
@@ -710,7 +748,7 @@ fn group_columns(table_width: u16) -> Vec<GroupColumn> {
     // Borders (2) and the `▸ ` marker (2), plus the new-connection mark, PID, and PROCESS columns
     // with the gap after each of the first two.
     let gap = GROUP_COLUMN_SPACING;
-    let fixed = 2 + 2 + (NEW_MARK_WIDTH + gap) + (GROUP_PID_WIDTH + gap) + PROCESS_MIN_WIDTH;
+    let fixed = 2 + 2 + (NEW_MARK_WIDTH + gap) + (GROUP_PID_WIDTH + gap) + GROUP_NAME_WIDTH;
     let width = |cols: &[GroupColumn]| -> u16 {
         cols.iter()
             .map(|c| c.heading().len() as u16 + gap)
@@ -790,7 +828,7 @@ fn render_group_table(
             .iter()
             .map(|c| Constraint::Length(c.heading().len() as u16)),
     );
-    widths.push(Constraint::Min(PROCESS_MIN_WIDTH));
+    widths.push(Constraint::Min(GROUP_NAME_WIDTH));
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -817,6 +855,7 @@ const NORMAL_HINTS: &[&str] = &[
     "[s] sort",
     "[P] processes",
     "[i] inspect",
+    "[y/Y] copy",
     "[space] pause",
     "[q] quit",
 ];
@@ -831,6 +870,7 @@ const GROUP_HINTS: &[&str] = &[
     "[f] filter",
     "[p] proto",
     "[i] inspect",
+    "[y/Y] copy",
     "[space] pause",
     "[q] quit",
 ];
@@ -972,6 +1012,8 @@ mod tests {
             groups: None,
             selected_group: None,
             owner_filter: None,
+            no_color: false,
+            notice: None,
         };
 
         // Render into a wide-enough in-memory buffer so addresses and labels do not clip.
@@ -1041,6 +1083,8 @@ mod tests {
             groups: None,
             selected_group: None,
             owner_filter: None,
+            no_color: false,
+            notice: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(200, 3)).unwrap();
@@ -1133,6 +1177,8 @@ mod tests {
             groups: None,
             selected_group: None,
             owner_filter: None,
+            no_color: false,
+            notice: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(120, 6)).unwrap();
@@ -1217,6 +1263,8 @@ mod tests {
             groups: None,
             selected_group: None,
             owner_filter: None,
+            no_color: false,
+            notice: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(100, 6)).unwrap();
@@ -1309,6 +1357,8 @@ mod tests {
             groups: Some(&groups),
             selected_group: groups.first(),
             owner_filter: None,
+            no_color: false,
+            notice: None,
         };
 
         let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
@@ -1352,14 +1402,14 @@ mod tests {
         );
         // Each step drops columns exactly when the next width no longer fits.
         assert_eq!(
-            group_columns(69),
+            group_columns(72),
             [Sockets, Tcp, Udp, Listen, Established, Hosts]
         );
-        assert_eq!(group_columns(68), [Sockets, Listen, Established, Hosts]);
-        assert_eq!(group_columns(59), [Sockets, Listen, Established, Hosts]);
-        assert_eq!(group_columns(58), [Sockets, Listen, Established]);
-        assert_eq!(group_columns(52), [Sockets, Listen, Established]);
-        assert_eq!(group_columns(51), [Sockets]);
+        assert_eq!(group_columns(71), [Sockets, Listen, Established, Hosts]);
+        assert_eq!(group_columns(62), [Sockets, Listen, Established, Hosts]);
+        assert_eq!(group_columns(61), [Sockets, Listen, Established]);
+        assert_eq!(group_columns(55), [Sockets, Listen, Established]);
+        assert_eq!(group_columns(54), [Sockets]);
     }
 
     /// Header fields with the given drop ranks, for testing [`fit_header_fields`].
@@ -1437,6 +1487,8 @@ mod tests {
                 groups: grouped.then_some(groups.as_slice()),
                 selected_group: None,
                 owner_filter: None,
+                no_color: false,
+                notice: None,
             };
             let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
             terminal
@@ -1449,5 +1501,88 @@ mod tests {
             assert!(line.contains("| LIVE"), "width {width}: {line}");
             assert!(!line.contains("interval"), "width {width}: {line}");
         }
+    }
+
+    #[test]
+    fn no_color_draws_without_colour_and_keeps_the_selection_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let sock = SocketEntry {
+            proto: "tcp",
+            local_addr: "192.168.1.42:51514".parse().unwrap(),
+            remote_addr: "10.0.0.15:443".parse().unwrap(),
+            state: TcpState::Established,
+            uid: 1000,
+            inode: 4242,
+            tx_queue: 0,
+            rx_queue: 0,
+        };
+        let proc_map = HashMap::new();
+        let user_names = HashMap::new();
+        let new_sockets = HashSet::new();
+
+        let draw = |no_color: bool| {
+            let snap = UiSnapshot {
+                sockets: std::slice::from_ref(&sock),
+                proc_map: &proc_map,
+                user_names: &user_names,
+                interval_ms: 1000,
+                paused: false,
+                filter_label: "ALL",
+                proto_label: "ALL",
+                sort_label: "DEFAULT",
+                search_query: "",
+                searching: false,
+                show_inspector: false,
+                selected_socket: Some(&sock),
+                refresh_error: None,
+                addr_width: MIN_ADDR_WIDTH,
+                hidden_owner_hint: None,
+                as_root: false,
+                new_sockets: &new_sockets,
+                groups: None,
+                selected_group: None,
+                owner_filter: None,
+                no_color,
+                notice: Some("copied 10.0.0.15:443"),
+            };
+            let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
+            let mut table_state = TableState::default();
+            table_state.select(Some(0));
+            terminal
+                .draw(|frame| {
+                    draw_ui(frame, &snap, &mut table_state);
+                })
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+
+        let coloured = draw(false);
+        assert!(
+            coloured
+                .content
+                .iter()
+                .any(|c| c.fg != Color::Reset || c.bg != Color::Reset)
+        );
+
+        let plain = draw(true);
+        assert!(
+            plain
+                .content
+                .iter()
+                .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+        );
+        // The selected row is reversed instead of drawn on a grey background.
+        assert!(
+            plain
+                .content
+                .iter()
+                .any(|c| c.modifier.contains(Modifier::REVERSED))
+        );
+        // The copy notice shows in the header.
+        let header: String = (0..plain.area.width)
+            .map(|x| plain[(x, 1)].symbol().to_string())
+            .collect();
+        assert!(header.contains("LIVE | copied 10.0.0.15:443"), "{header}");
     }
 }

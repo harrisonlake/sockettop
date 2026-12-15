@@ -4,6 +4,7 @@
 //! `crossterm` terminal view with filtering, sorting, scrolling, inspector toggle,
 //! and pause controls.
 
+mod clipboard;
 mod groups;
 mod json;
 mod net_sockets;
@@ -30,7 +31,7 @@ use ratatui::widgets::TableState;
 
 use groups::{GroupKey, ProcessGroup, format_group_table, group_by_process};
 use net_sockets::{
-    SocketEntry, SocketKey, TcpState, address_column_width, display_state_for_proto,
+    SocketEntry, SocketKey, TcpState, address_column_width, display_ip, display_state_for_proto,
     format_socket_addr, parse_proc_net_tcp, parse_proc_net_tcp6, parse_proc_net_udp,
     parse_proc_net_udp6, socket_key,
 };
@@ -490,6 +491,53 @@ fn owner_key(proc_map: &InodeMap, entry: &SocketEntry) -> GroupKey {
     primary_owner(proc_map, entry.inode).map(|p| p.pid)
 }
 
+/// `true` when the `NO_COLOR` environment variable is set to anything but an empty string, as the
+/// convention at no-color.org asks.
+fn no_color_requested() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
+/// How long a notice such as "copied 10.0.0.1:443" stays in the header.
+const NOTICE_DURATION: Duration = Duration::from_secs(2);
+
+/// The text `y` (or `Y`, when `alternate`) copies from the selected row, with the header notice
+/// confirming it; `Err` is a notice explaining why nothing was copied.
+///
+/// - Socket view: `y` copies the remote address, or the local one for a socket with no remote
+///   end (listening or unconnected); `Y` copies the owner's PID.
+/// - Process view: `y` copies the PID; `Y` copies the full command line.
+fn copy_target(
+    alternate: bool,
+    selected_socket: Option<&SocketEntry>,
+    selected_group: Option<&ProcessGroup>,
+    proc_map: &InodeMap,
+) -> Result<(String, String), &'static str> {
+    const NO_OWNER: &str = "nothing to copy: the owner is hidden or kernel-held";
+    if let Some(group) = selected_group {
+        let pid = group.pid.ok_or(NO_OWNER)?;
+        return Ok(if alternate {
+            let command = group.cmdline.clone().unwrap_or_else(|| group.name.clone());
+            (command, format!("copied the command of {}", group.name))
+        } else {
+            (pid.to_string(), format!("copied PID {pid}"))
+        });
+    }
+    let entry = selected_socket.ok_or("nothing selected")?;
+    if alternate {
+        let pid = primary_owner(proc_map, entry.inode).ok_or(NO_OWNER)?.pid;
+        return Ok((pid.to_string(), format!("copied PID {pid}")));
+    }
+    let connected =
+        !display_ip(entry.remote_addr).is_unspecified() || entry.remote_addr.port() != 0;
+    let addr = format_socket_addr(if connected {
+        entry.remote_addr
+    } else {
+        entry.local_addr
+    });
+    let notice = format!("copied {addr}");
+    Ok((addr, notice))
+}
+
 /// Prints a single plain-text snapshot to stdout.
 fn print_once(view: &ViewOptions) -> io::Result<()> {
     let proc_map = build_inode_map()?;
@@ -862,6 +910,9 @@ fn event_loop(
     let launched = Instant::now();
     let as_root = users::running_as_root();
     let mut new_sockets = NewSockets::new(&all_sockets);
+    let no_color = no_color_requested();
+    // Header message after `y` / `Y`, with when it was set; cleared after `NOTICE_DURATION`.
+    let mut notice: Option<(String, Instant)> = None;
 
     let mut visible_sockets = Vec::new();
     // One row per process in the `P` view; empty in the socket view.
@@ -878,6 +929,12 @@ fn event_loop(
     );
 
     loop {
+        if notice
+            .as_ref()
+            .is_some_and(|(_, set)| set.elapsed() >= NOTICE_DURATION)
+        {
+            notice = None;
+        }
         let highlighted = new_sockets.highlighted(Instant::now());
         terminal.draw(|frame| {
             let selected = table_state.selected();
@@ -913,13 +970,19 @@ fn event_loop(
                 groups: view.grouped.then_some(visible_groups.as_slice()),
                 selected_group,
                 owner_filter: owner_label.as_deref(),
+                no_color,
+                notice: notice.as_ref().map(|(text, _)| text.as_str()),
             };
             table_layout = draw_ui(frame, &snap, &mut table_state);
         })?;
 
         // Poll only for the remaining time until the next scheduled refresh tick.
         let elapsed = last_tick.elapsed();
-        let timeout = interval.saturating_sub(elapsed);
+        let mut timeout = interval.saturating_sub(elapsed);
+        // Wake up in time to take a notice down, even with a long refresh interval.
+        if let Some((_, set)) = &notice {
+            timeout = timeout.min(NOTICE_DURATION.saturating_sub(set.elapsed()));
+        }
 
         // Rows in the current view, for moving the cursor.
         let row_count = if view.grouped {
@@ -1091,6 +1154,26 @@ fn event_loop(
                     }
                     KeyCode::Char('i') => {
                         show_inspector = !show_inspector;
+                    }
+                    // `y` copies the address (or PID in the process view), `Y` the PID (or
+                    // command line), through the terminal's clipboard support (OSC 52).
+                    KeyCode::Char(c @ ('y' | 'Y')) => {
+                        let selected = table_state.selected();
+                        let (socket, group) = if view.grouped {
+                            (None, selected.and_then(|idx| visible_groups.get(idx)))
+                        } else {
+                            (selected.and_then(|idx| visible_sockets.get(idx)), None)
+                        };
+                        let message = match copy_target(c == 'Y', socket, group, &proc_map) {
+                            Ok((text, message)) => {
+                                let backend = terminal.backend_mut();
+                                backend.write_all(clipboard::osc52(&text).as_bytes())?;
+                                backend.flush()?;
+                                message
+                            }
+                            Err(reason) => reason.to_string(),
+                        };
+                        notice = Some((message, Instant::now()));
                     }
                     _ => {}
                 }
@@ -1913,5 +1996,83 @@ mod tests {
         // Does not falsely match a different IPv4 address or a port substring like "844".
         assert!(!matches_search(&mapped_sock, &proc_map, "192.168.1.99"));
         assert!(!matches_search(&mapped_sock, &proc_map, "844"));
+    }
+
+    #[test]
+    fn copy_target_picks_the_useful_value() {
+        let mut connected = sample_socket(51514, TcpState::Established, 7);
+        connected.remote_addr = "[::ffff:140.82.113.26]:443".parse().unwrap();
+        let listener = sample_socket(8080, TcpState::Listen, 8);
+        let hidden = sample_socket(9090, TcpState::Established, 9);
+        let mut proc_map = InodeMap::new();
+        for inode in [7, 8] {
+            proc_map.insert(
+                inode,
+                vec![ProcessInfo {
+                    pid: 4321,
+                    name: "nginx".to_string(),
+                    cmdline: Some("nginx: master process".to_string()),
+                }],
+            );
+        }
+        let copy = |alternate, socket: &SocketEntry| {
+            copy_target(alternate, Some(socket), None, &proc_map).map(|(text, _)| text)
+        };
+
+        // `y`: the remote end, unwrapped from IPv4-mapped form; the local address when there is none.
+        assert_eq!(copy(false, &connected), Ok("140.82.113.26:443".to_string()));
+        assert_eq!(copy(false, &listener), Ok("127.0.0.1:8080".to_string()));
+        // `Y`: the owner's PID, or an explanation when it's unknown.
+        assert_eq!(copy(true, &connected), Ok("4321".to_string()));
+        assert!(copy(true, &hidden).is_err());
+        assert_eq!(
+            copy_target(false, None, None, &proc_map),
+            Err("nothing selected")
+        );
+
+        // Process view: `y` the PID, `Y` the full command line.
+        let groups = group_by_process(
+            &[connected.clone(), listener.clone(), hidden.clone()],
+            &proc_map,
+        );
+        let nginx = groups.iter().find(|g| g.pid == Some(4321)).unwrap();
+        let no_owner = groups.iter().find(|g| g.pid.is_none()).unwrap();
+        assert_eq!(
+            copy_target(false, None, Some(nginx), &proc_map),
+            Ok(("4321".to_string(), "copied PID 4321".to_string()))
+        );
+        assert_eq!(
+            copy_target(true, None, Some(nginx), &proc_map).map(|(text, _)| text),
+            Ok("nginx: master process".to_string())
+        );
+        assert!(copy_target(false, None, Some(no_owner), &proc_map).is_err());
+    }
+
+    #[test]
+    fn completions_and_man_page_cover_every_flag() {
+        let flags: Vec<&str> = USAGE
+            .split(|c: char| c.is_whitespace() || "[]|(),;".contains(c))
+            .filter(|word| word.starts_with("--"))
+            .collect();
+        assert!(flags.contains(&"--interval-ms"), "{flags:?}");
+        // The man page escapes `-` as `\-`.
+        let man = include_str!("../docs/socktop.1").replace("\\-", "-");
+        for (file, text) in [
+            ("socktop.bash", include_str!("../completions/socktop.bash")),
+            ("_socktop", include_str!("../completions/_socktop")),
+            ("socktop.1", man.as_str()),
+        ] {
+            for flag in &flags {
+                assert!(text.contains(flag), "{file} is missing {flag}");
+            }
+        }
+        // fish names long options without the dashes: `-l interval-ms`.
+        let fish = include_str!("../completions/socktop.fish");
+        for flag in &flags {
+            assert!(
+                fish.contains(&format!("-l {}", &flag[2..])),
+                "socktop.fish is missing {flag}"
+            );
+        }
     }
 }
